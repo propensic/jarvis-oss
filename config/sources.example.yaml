@@ -1,0 +1,50 @@
+# Copy to sources.yaml and fill in credentials via environment variables.
+# jarvis-oss discover --config config/sources.yaml --all
+
+graph:
+  # memory writes .jarvis/graph.json; neo4j uses docker compose Bolt
+  backend: memory
+  path: .jarvis/graph.json
+  # backend: neo4j
+  # uri: bolt://localhost:7687
+  # user: neo4j
+  # password: ${NEO4J_PASSWORD}
+
+sources:
+  nmap:
+    enabled: true
+    # Required when running live scans — never defaults to a network
+    target: ${NMAP_TARGET}
+    # Or feed recorded XML instead of scanning:
+    # xml_path: fixtures/nmap_sample.xml
+
+  netbox:
+    enabled: false
+    url: ${NETBOX_URL}
+    token: ${NETBOX_TOKEN}
+    # owner_custom_field: owner
+
+  openaudit:
+    enabled: false
+    url: ${OPENAUDIT_URL}
+    username: ${OPENAUDIT_USERNAME}
+    password: ${OPENAUDIT_PASSWORD}
+
+  zabbix:
+    enabled: false
+    url: ${ZABBIX_URL}
+    user: ${ZABBIX_USER}
+    password: ${ZABBIX_PASSWORD}
+
+  glpi:
+    enabled: false
+    url: ${GLPI_URL}
+    app_token: ${GLPI_APP_TOKEN}
+    user_token: ${GLPI_USER_TOKEN}
+
+  snipeit:
+    enabled: false
+    url: ${SNIPEIT_URL}
+    token: ${SNIPEIT_TOKEN}
+    # mac_custom_field: MAC Address
+    # ip_custom_field: IP Address

@@ -1,0 +1,21 @@
+{
+  "hosts": [
+    {
+      "hostid": "10084",
+      "host": "macbook-pro.local",
+      "name": "macbook-pro.local",
+      "interfaces": [
+        {"interfaceid": "1", "ip": "192.168.1.10", "dns": "macbook-pro.local", "mac": "AA:BB:CC:DD:EE:01", "main": "1"}
+      ],
+      "inventory": {
+        "os": "macOS 15.0",
+        "serialno_a": "C02ZABBIX1",
+        "asset_tag": "ZBX-1",
+        "model": "MacBook Pro",
+        "vendor": "Apple",
+        "location": "Home Lab",
+        "macaddress_a": "AA:BB:CC:DD:EE:01"
+      }
+    }
+  ]
+}

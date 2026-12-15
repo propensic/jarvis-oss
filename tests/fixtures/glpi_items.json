@@ -1,0 +1,35 @@
+{
+  "items": [
+    {
+      "id": 40,
+      "_itemtype": "Computer",
+      "name": "macbook-pro.local",
+      "serial": "C02GLPI0001",
+      "otherserial": "GLPI-40",
+      "manufacturers_id": "Apple",
+      "computermodels_id": "MacBook Pro",
+      "locations_id": "Home Lab",
+      "states_id": "Production",
+      "operatingsystems_id": "macOS 15.0",
+      "users_id": "Rahul",
+      "networks_id": "LAN-Home",
+      "_networkports": {
+        "NetworkPortEthernet": [
+          {
+            "id": 1,
+            "name": "en0",
+            "mac": "AA:BB:CC:DD:EE:01",
+            "NetworkNameList": [
+              {
+                "IPAddress": [{"name": "192.168.1.10"}]
+              }
+            ]
+          }
+        ]
+      },
+      "_softwares": [
+        {"softwares_id": "Chrome", "softwareversions_id": "120.0"}
+      ]
+    }
+  ]
+}

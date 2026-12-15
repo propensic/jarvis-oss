@@ -1,0 +1,40 @@
+{
+  "devices": [
+    {
+      "id": 1,
+      "name": "macbook-pro.local",
+      "serial": "C02NETBOX1",
+      "asset_tag": "NB-100",
+      "status": {"value": "active", "label": "Active"},
+      "site": {"id": 1, "name": "Home Lab"},
+      "device_type": {
+        "model": "MacBook Pro",
+        "manufacturer": {"name": "Apple"}
+      },
+      "primary_ip4": {"address": "192.168.1.10/24"},
+      "interfaces": [
+        {"mac_address": "AA:BB:CC:DD:EE:01", "untagged_vlan": {"name": "vlan-home"}}
+      ]
+    },
+    {
+      "id": 2,
+      "name": "conflict-host",
+      "serial": "SERIAL-NETBOX",
+      "asset_tag": "NB-200",
+      "status": {"value": "active", "label": "Active"},
+      "site": {"id": 1, "name": "Home Lab"},
+      "device_type": {
+        "model": "ThinkPad",
+        "manufacturer": {"name": "Lenovo"}
+      },
+      "primary_ip4": {"address": "192.168.1.55/24"},
+      "interfaces": [
+        {"mac_address": "11:22:33:44:55:66"}
+      ]
+    }
+  ],
+  "ip_addresses": [],
+  "prefixes": [
+    {"prefix": "192.168.1.0/24", "site": {"name": "Home Lab"}}
+  ]
+}

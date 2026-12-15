@@ -1,0 +1,20 @@
+{
+  "devices": [
+    {
+      "id": 8,
+      "hostname": "macbook-pro.local",
+      "serial": "C02OPENAUD",
+      "manufacturer": "Apple",
+      "model": "MacBook Pro",
+      "os_name": "macOS 15.0",
+      "ip": "192.168.1.10",
+      "mac": "AA:BB:CC:DD:EE:01",
+      "owner": "Rahul"
+    }
+  ],
+  "components": [
+    {"type": "software", "device_id": "8", "name": "Chrome", "version": "120.0"},
+    {"type": "software", "device_id": "8", "name": "Slack", "version": "4.36"},
+    {"type": "ip_address", "device_id": "8", "ip": "192.168.1.10"}
+  ]
+}

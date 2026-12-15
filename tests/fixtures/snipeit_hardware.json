@@ -1,0 +1,44 @@
+{
+  "hardware": [
+    {
+      "id": 12,
+      "name": "Rahul MacBook Pro",
+      "asset_tag": "SNIPE-12",
+      "serial": "C02SNIPEIT1",
+      "status_label": {"name": "Ready to Deploy"},
+      "model": {
+        "name": "MacBook Pro",
+        "manufacturer": {"name": "Apple"}
+      },
+      "location": {"name": "Home Lab"},
+      "assigned_to": {
+        "id": 3,
+        "name": "Rahul",
+        "email": "rahul@example.com"
+      },
+      "custom_fields": {
+        "MAC Address": {"field": "MAC Address", "value": "AA:BB:CC:DD:EE:01"}
+      }
+    },
+    {
+      "id": 99,
+      "name": "Conflict Laptop",
+      "asset_tag": "SNIPE-99",
+      "serial": "SERIAL-SNIPE",
+      "status_label": {"name": "Deployed"},
+      "model": {
+        "name": "ThinkPad",
+        "manufacturer": {"name": "Lenovo"}
+      },
+      "location": {"name": "Home Lab"},
+      "assigned_to": {
+        "id": 3,
+        "name": "Rahul",
+        "email": "rahul@example.com"
+      },
+      "custom_fields": {
+        "MAC Address": {"field": "MAC Address", "value": "11:22:33:44:55:66"}
+      }
+    }
+  ]
+}
