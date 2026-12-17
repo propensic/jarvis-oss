@@ -19,6 +19,7 @@ from jarvis_oss.graph.models import (
     normalize_serial,
     normalize_value,
 )
+from jarvis_oss.graph.models import dt_meta
 from jarvis_oss.graph.risk import compute_risk
 from jarvis_oss.graph.store import GraphStore
 
@@ -217,6 +218,7 @@ def apply_observations(store: GraphStore, observations: list[Observation]) -> Ch
             ip_val = normalize_value(ip)
             if not ip_val:
                 continue
+            mac = _obs_macs(obs)[0] if _obs_macs(obs) else None
             changeset.edges.append(
                 (
                     asset_uid,
@@ -225,6 +227,11 @@ def apply_observations(store: GraphStore, observations: list[Observation]) -> Ch
                         target_key=ip_val,
                         source=obs.source,
                         observed_at=obs.observed_at,
+                        meta={
+                            "first_seen": dt_meta(obs.observed_at),
+                            "last_seen": dt_meta(obs.observed_at),
+                            "mac": mac,
+                        },
                     ),
                 )
             )
@@ -409,6 +416,26 @@ def apply_observations(store: GraphStore, observations: list[Observation]) -> Ch
 
     # Apply first so risk sees merged state — but risk uses store+changeset via temporary apply
     store.apply(changeset)
+
+    for obs in observations:
+        asset_uid = None
+        src = store.get_asset_source(obs.asset_source_key)
+        if src:
+            asset_uid = src.asset_uid
+        if not asset_uid:
+            continue
+        current_ips = {ip for ip in (normalize_value(v) for v in obs.ips) if ip}
+        mac = _obs_macs(obs)[0] if _obs_macs(obs) else None
+        for ip in current_ips:
+            if hasattr(store, "close_ip_conflicts"):
+                store.close_ip_conflicts(ip, asset_uid, obs.observed_at, mac)
+        if current_ips and hasattr(store, "close_missing_ips"):
+            store.close_missing_ips(asset_uid, obs.source, current_ips, obs.observed_at)
+
+    from jarvis_oss.graph.promote import promote_observed_hosts
+
+    promoted = promote_observed_hosts(store, observations)
+    changeset.touched_asset_uids.update(promoted)
 
     # Recompute conflicts on store (canonical) and risks
     risk_changes = ChangeSet()

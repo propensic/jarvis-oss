@@ -1,0 +1,5 @@
+{"timestamp":"2026-12-10T12:00:00.000000+0000","event_type":"flow","flow_id":1001,"src_ip":"192.168.1.10","src_port":54321,"dest_ip":"8.8.8.8","dest_port":53,"proto":"UDP","app_proto":"dns","flow":{"start":"2026-12-10T12:00:00.000000+0000","bytes_toserver":80,"bytes_toclient":120}}
+{"timestamp":"2026-12-10T12:00:02.000000+0000","event_type":"flow","flow_id":1002,"src_ip":"192.168.1.77","src_port":4444,"dest_ip":"1.1.1.1","dest_port":443,"proto":"TCP","app_proto":"tls","flow":{"start":"2026-12-10T12:00:02.000000+0000","bytes_toserver":200,"bytes_toclient":400}}
+{"timestamp":"2026-12-10T12:01:00.000000+0000","event_type":"alert","flow_id":1003,"src_ip":"192.168.1.10","dest_ip":"203.0.113.9","proto":"TCP","alert":{"signature_id":2000001,"signature":"ET SCAN","category":"Attempted Information Leak","severity":1}}
+{"timestamp":"2026-12-10T12:00:00.000000+0000","event_type":"dns","flow_id":1001,"src_ip":"192.168.1.10","dest_ip":"8.8.8.8","dns":{"rrname":"dns.google"}}
+{"timestamp":"2026-12-10T12:00:03.000000+0000","event_type":"tls","flow_id":1004,"src_ip":"192.168.1.10","dest_ip":"192.168.1.20","tls":{"sni":"nas.local"}}

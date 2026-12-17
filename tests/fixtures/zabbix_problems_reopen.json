@@ -1,0 +1,13 @@
+{
+  "problems": [
+    {
+      "eventid": "1003",
+      "objectid": "2001",
+      "clock": "1765368300",
+      "name": "High CPU",
+      "severity": "4",
+      "hosts": [{"hostid": "10001", "host": "macbook"}]
+    }
+  ],
+  "recoveries": []
+}

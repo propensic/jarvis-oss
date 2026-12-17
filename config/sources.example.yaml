@@ -1,5 +1,6 @@
 # Copy to sources.yaml and fill in credentials via environment variables.
 # jarvis-oss discover --config config/sources.yaml --all
+# jarvis-oss observe --config config/sources.yaml --source zeek
 
 graph:
   # memory writes .jarvis/graph.json; neo4j uses docker compose Bolt
@@ -10,13 +11,24 @@ graph:
   # user: neo4j
   # password: ${NEO4J_PASSWORD}
 
+network:
+  home_cidrs:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - fc00::/7
+  ip_hold: 24          # hours
+  lookback: 15         # minutes
+  ledger_retain: 7     # days
+  signal_open_ttl: 7   # days
+
 sources:
   nmap:
     enabled: true
-    # Required when running live scans — never defaults to a network
-    target: ${NMAP_TARGET}
-    # Or feed recorded XML instead of scanning:
-    # xml_path: fixtures/nmap_sample.xml
+    # Recorded scan (no nmap binary required). Comment out to use a live target.
+    xml_path: tests/fixtures/nmap_sample.xml
+    # Live scan — requires nmap on PATH (brew install nmap). Never defaults to a network.
+    # target: ${NMAP_TARGET}
 
   netbox:
     enabled: false
@@ -48,3 +60,34 @@ sources:
     token: ${SNIPEIT_TOKEN}
     # mac_custom_field: MAC Address
     # ip_custom_field: IP Address
+
+  zeek:
+    enabled: true
+    log_dir: tests/fixtures/zeek
+    # conn_path: tests/fixtures/zeek/conn.log
+
+  suricata:
+    enabled: false
+    eve_path: tests/fixtures/suricata_eve.json
+
+  arkime:
+    enabled: false
+    sessions_path: tests/fixtures/arkime_sessions.json
+    # url: ${ARKIME_URL}
+    # user: ${ARKIME_USER}
+    # password: ${ARKIME_PASSWORD}
+
+  wazuh:
+    enabled: false
+    agents_path: tests/fixtures/wazuh_agents.json
+    alerts_path: tests/fixtures/wazuh_alerts.json
+    # url: ${WAZUH_URL}
+    # user: ${WAZUH_USER}
+    # password: ${WAZUH_PASSWORD}
+
+  zabbix_problems:
+    enabled: false
+    problems_path: tests/fixtures/zabbix_problems.json
+    # url: ${ZABBIX_URL}
+    # user: ${ZABBIX_USER}
+    # password: ${ZABBIX_PASSWORD}

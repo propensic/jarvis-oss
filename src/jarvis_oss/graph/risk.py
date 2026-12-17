@@ -29,7 +29,9 @@ def compute_risk(store: GraphStore, asset_uid: str, *, now: datetime | None = No
 
     seen_by_scan = bool(source_names & SCAN_SOURCES)
     seen_by_inventory = bool(source_names & INVENTORY_SOURCES)
-    if seen_by_scan and not seen_by_inventory:
+    kinds_preview = {a.value.casefold() for a in assertions if a.field == "kind" and not a.stale}
+    observed_only = "observed_host" in kinds_preview and not seen_by_inventory
+    if (seen_by_scan or observed_only) and not seen_by_inventory:
         score += 40
         reasons.append("unmanaged")
 

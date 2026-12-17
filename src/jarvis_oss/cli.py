@@ -1,4 +1,4 @@
-"""jarvis-oss CLI — discover assets and print the asset tree."""
+"""jarvis-oss CLI — discover assets, observe network visibility, print trees."""
 
 from __future__ import annotations
 
@@ -6,14 +6,22 @@ import argparse
 import os
 import sys
 from collections import defaultdict
+from datetime import timedelta
 from pathlib import Path
 
-from jarvis_oss.config import graph_settings, load_sources_config
+from jarvis_oss.config import graph_settings, load_sources_config, network_settings
+from jarvis_oss.graph.attribute import DEFAULT_HOME_CIDRS, NetworkConfig
+from jarvis_oss.graph.ingest import ingest_records
 from jarvis_oss.graph.merge import apply_observations
-from jarvis_oss.graph.models import Assertion, normalize_key
+from jarvis_oss.graph.models import Assertion, IngestCheckpoint, normalize_key, utcnow
 from jarvis_oss.graph.persist import dump_store, load_store
 from jarvis_oss.graph.store import GraphStore, InMemoryStore, Neo4jStore
-from jarvis_oss.sources.registry import build_source, source_registry
+from jarvis_oss.sources.registry import (
+    build_source,
+    build_visibility_source,
+    source_registry,
+    visibility_registry,
+)
 
 
 def _memory_path(graph: dict) -> Path:
@@ -29,6 +37,7 @@ def build_store(graph: dict) -> GraphStore:
             password=graph.get("password") or os.environ.get("NEO4J_PASSWORD", "jarvis-dev"),
         )
         store.ensure_schema()
+        store.load_from_neo4j()
         return store
     return load_store(_memory_path(graph))
 
@@ -36,9 +45,19 @@ def build_store(graph: dict) -> GraphStore:
 def save_store(store: GraphStore, graph: dict) -> None:
     if isinstance(store, InMemoryStore):
         dump_store(store, _memory_path(graph))
-    elif isinstance(store, Neo4jStore):
-        # Neo4j writes happen in apply(); also mirror memory side already applied
-        pass
+
+
+def network_config_from(options: dict) -> NetworkConfig:
+    home = options.get("home_cidrs") or list(DEFAULT_HOME_CIDRS)
+    if isinstance(home, str):
+        home = [home]
+    return NetworkConfig(
+        home_cidrs=tuple(home),
+        ip_hold=timedelta(hours=float(options.get("ip_hold") or 24)),
+        lookback=timedelta(minutes=float(options.get("lookback") or 15)),
+        ledger_retain=timedelta(days=float(options.get("ledger_retain") or 7)),
+        signal_open_ttl=timedelta(days=float(options.get("signal_open_ttl") or 7)),
+    )
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
@@ -63,6 +82,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
         options = dict(cfg.options) if cfg else {}
         if name == "nmap" and args.target:
             options["target"] = args.target
+            options["force_live"] = True
         if cfg and not cfg.enabled and not args.source:
             continue
         if cfg is None:
@@ -73,7 +93,12 @@ def cmd_discover(args: argparse.Namespace) -> int:
             cfg.options.update(options)
 
         source = build_source(name, cfg)
-        observations = list(source.discover())
+        try:
+            observations = list(source.discover())
+        except (RuntimeError, ValueError, FileNotFoundError) as exc:
+            print(f"error ({name}): {exc}", file=sys.stderr)
+            store.close()
+            return 1
         apply_observations(store, observations)
         print(f"{name}: {len(observations)} observation(s)")
 
@@ -83,25 +108,98 @@ def cmd_discover(args: argparse.Namespace) -> int:
     return 0
 
 
+def _checkpoint_for(name: str, cfg) -> IngestCheckpoint:
+    options = cfg.options if cfg else {}
+    path = options.get("log_dir") or options.get("eve_path") or options.get("sessions_path") or options.get("alerts_path")
+    inode = None
+    offset = None
+    if path and Path(path).exists():
+        stat = Path(path).stat()
+        inode = getattr(stat, "st_ino", None)
+        offset = stat.st_size
+    return IngestCheckpoint(
+        source=name,
+        stream=name,
+        path=str(path) if path else None,
+        inode=inode,
+        offset=offset,
+        last_event_ts=utcnow(),
+    )
+
+
+def cmd_observe(args: argparse.Namespace) -> int:
+    config_path = Path(args.config)
+    configs = load_sources_config(config_path) if config_path.exists() else {}
+    graph = graph_settings(configs) if configs else {}
+    network = network_config_from(network_settings(configs) if configs else {})
+    store = build_store(graph)
+
+    names: list[str]
+    if args.all:
+        names = [n for n in visibility_registry if configs.get(n) and configs[n].enabled]
+        if not names:
+            names = list(visibility_registry)
+    elif args.source:
+        names = [args.source]
+    else:
+        print("specify --source or --all", file=sys.stderr)
+        return 2
+
+    for name in names:
+        cfg = configs.get(name)
+        options = dict(cfg.options) if cfg else {}
+        if cfg and not cfg.enabled and not args.source:
+            continue
+        if cfg is None:
+            from jarvis_oss.sources.base import SourceConfig
+
+            cfg = SourceConfig(name=name, options=options)
+        else:
+            cfg.options.update(options)
+        source = build_visibility_source(name, cfg)
+        try:
+            records = list(source.observe())
+        except (RuntimeError, ValueError, FileNotFoundError, KeyError) as exc:
+            print(f"error ({name}): {exc}", file=sys.stderr)
+            store.close()
+            return 1
+        stats = ingest_records(store, records, network)
+        ckpt = _checkpoint_for(name, cfg)
+        if isinstance(store, Neo4jStore):
+            store.put_checkpoint(ckpt)
+        else:
+            store.put_checkpoint(ckpt)
+        print(f"{name}: {stats['applied']} applied, {stats['skipped']} skipped")
+
+    save_store(store, graph)
+    print(f"assets in graph: {len(store.list_assets())}")
+    store.close()
+    return 0
+
+
 def format_asset_tree(store: GraphStore, uid: str) -> str:
+    resolved = store.resolve_uid(uid) if hasattr(store, "resolve_uid") else uid
     asset = store.get_asset(uid)
     if asset is None:
         return f"asset not found: {uid}"
 
-    assertions = store.assertions_for(uid)
-    edges = store.edges_for(uid)
-    conflicts = store.conflicts_for(uid)
-    sources = store.asset_sources_for(uid)
-    risk = store.risk_for(uid)
+    assertions = store.assertions_for(resolved)
+    edges = store.edges_for(resolved)
+    conflicts = store.conflicts_for(resolved)
+    sources = store.asset_sources_for(resolved)
+    risk = store.risk_for(resolved)
+    sentinel = store.sentinel_for(resolved) if hasattr(store, "sentinel_for") else None
 
     by_field: dict[str, list[Assertion]] = defaultdict(list)
     for a in assertions:
         by_field[a.field].append(a)
 
     lines: list[str] = []
-    title = asset.display_name or uid
+    title = asset.display_name or resolved
     lines.append(title)
-    lines.append(f"  uid: {uid}")
+    lines.append(f"  uid: {resolved}")
+    if uid != resolved:
+        lines.append(f"  redirected_from: {uid}")
 
     for field in sorted(by_field):
         if field in {"owner", "segment"}:
@@ -157,8 +255,43 @@ def format_asset_tree(store: GraphStore, uid: str) -> str:
                 label = f"{label} {product}"
             lines.append(f"    - {label} ({edge.source})")
 
+    if hasattr(store, "comm_for"):
+        comms = store.comm_for(resolved)
+        if comms:
+            lines.append("  Traffic:")
+            for comm in comms:
+                direction = "->" if comm.src_uid == resolved else "<-"
+                peer = comm.dst_key if comm.src_uid == resolved else comm.src_uid
+                lines.append(
+                    f"    - {direction} {peer} {comm.proto}/{comm.dst_port} "
+                    f"conns={comm.conn_count} bytes={comm.bytes_orig + comm.bytes_resp} ({comm.source})"
+                )
+
+        queries = store.queried_for(resolved)
+        if queries:
+            lines.append("  Queries:")
+            for query in queries:
+                lines.append(f"    - {query.name} count={query.count} ({query.source})")
+
+        open_signals = store.signals_for(resolved, include_closed=False)
+        all_signals = store.signals_for(resolved, include_closed=True)
+        historical = len(all_signals) - len(open_signals)
+        lines.append("  Risk Signals:")
+        if not open_signals:
+            lines.append("    - none")
+        else:
+            for signal in open_signals:
+                occ = len(store.occurrences_for(signal.uid))
+                lines.append(
+                    f"    - {signal.title or signal.uid} status={signal.status} occurrences={occ} ({signal.source})"
+                )
+        if historical:
+            lines.append(f"  Historical signals: {historical}")
+
     if risk:
         lines.append(f"  Risk Score: {risk.score} ({', '.join(risk.reasons) or 'none'})")
+    if sentinel:
+        lines.append(f"  Sentinel Score: {sentinel.score} ({', '.join(sentinel.reasons) or 'none'})")
 
     lines.append("  Sources:")
     for src in sorted(sources, key=lambda s: s.key):
@@ -169,8 +302,7 @@ def format_asset_tree(store: GraphStore, uid: str) -> str:
         lines.append("    - none")
     else:
         assertion_map = {a.uid: a for a in assertions}
-        # also include any owner/segment assertions that might only be in conflict set
-        for a in store.assertions_for(uid, include_stale=True):
+        for a in store.assertions_for(resolved, include_stale=True):
             assertion_map.setdefault(a.uid, a)
         seen: set[tuple[str, str, str]] = set()
         for conflict in conflicts:
@@ -195,8 +327,6 @@ def cmd_asset(args: argparse.Namespace) -> int:
     configs = load_sources_config(config_path) if config_path.exists() else {}
     graph = graph_settings(configs) if configs else {}
     store = build_store(graph)
-    if isinstance(store, Neo4jStore):
-        store.load_from_neo4j()
     print(format_asset_tree(store, args.uid))
     store.close()
     return 0
@@ -207,38 +337,80 @@ def cmd_list(args: argparse.Namespace) -> int:
     configs = load_sources_config(config_path) if config_path.exists() else {}
     graph = graph_settings(configs) if configs else {}
     store = build_store(graph)
-    if isinstance(store, Neo4jStore):
-        store.load_from_neo4j()
     for asset in store.list_assets():
         print(f"{asset.uid}\t{asset.display_name or ''}")
     store.close()
     return 0
 
 
+def cmd_signals(args: argparse.Namespace) -> int:
+    config_path = Path(args.config)
+    configs = load_sources_config(config_path) if config_path.exists() else {}
+    graph = graph_settings(configs) if configs else {}
+    store = build_store(graph)
+    mem = store._memory if isinstance(store, Neo4jStore) else store
+    signals = list(mem.signals.values())
+    if not args.all:
+        signals = [s for s in signals if s.status == "open"]
+    for signal in sorted(signals, key=lambda s: s.uid):
+        occs = mem.occurrences_for(signal.uid)
+        print(
+            f"{signal.uid}\tasset={signal.asset_uid or '-'}\tstatus={signal.status}\t"
+            f"occurrences={len(occs)}\tsource={signal.source}\t{signal.title or ''}"
+        )
+        if args.all:
+            for occ in occs:
+                print(f"  occurrence {occ.uid} status={occ.status} at={occ.observed_at.isoformat()}")
+    store.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="jarvis-oss", description="JARVIS OSS Fragment 1 — Asset Discovery")
-    parser.add_argument(
+    default_config = str(Path("config/sources.yaml"))
+    parser = argparse.ArgumentParser(prog="jarvis-oss", description="JARVIS OSS — asset discovery and network visibility")
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument(
         "--config",
-        default=str(Path("config/sources.yaml")),
-        help="path to sources YAML (default: config/sources.yaml)",
+        default=argparse.SUPPRESS,
+        help=f"path to sources YAML (default: {default_config})",
     )
+    parser.add_argument("--config", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    discover = sub.add_parser("discover", help="run discovery sources into the asset graph")
+    discover = sub.add_parser(
+        "discover",
+        parents=[shared],
+        help="run discovery sources into the asset graph",
+    )
     discover.add_argument("--source", choices=sorted(source_registry), help="single source")
     discover.add_argument("--all", action="store_true", help="all enabled sources")
     discover.add_argument("--target", help="nmap target override")
     discover.add_argument("--persist-memory", action="store_true", help=argparse.SUPPRESS)
     discover.set_defaults(func=cmd_discover)
 
-    asset = sub.add_parser("asset", help="print asset tree")
+    observe = sub.add_parser(
+        "observe",
+        parents=[shared],
+        help="ingest network visibility sources into the asset graph",
+    )
+    observe.add_argument("--source", choices=sorted(visibility_registry), help="single visibility source")
+    observe.add_argument("--all", action="store_true", help="all enabled visibility sources")
+    observe.set_defaults(func=cmd_observe)
+
+    asset = sub.add_parser("asset", parents=[shared], help="print asset tree")
     asset.add_argument("uid")
     asset.set_defaults(func=cmd_asset)
 
-    list_cmd = sub.add_parser("list", help="list asset uids")
+    list_cmd = sub.add_parser("list", parents=[shared], help="list asset uids")
     list_cmd.set_defaults(func=cmd_list)
 
+    signals = sub.add_parser("signals", parents=[shared], help="list risk signals")
+    signals.add_argument("--all", action="store_true", help="include resolved and expired signals")
+    signals.set_defaults(func=cmd_signals)
+
     args = parser.parse_args(argv)
+    if not getattr(args, "config", None):
+        args.config = default_config
     return args.func(args)
 
 

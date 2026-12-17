@@ -19,28 +19,51 @@ class NmapSource(DiscoverySource):
         yield from parse_nmap_xml(xml_text, segment=self.config.options.get("target"))
 
     def _load_xml(self) -> str:
+        # --target / options.target forces a live scan even when xml_path is configured
+        force_live = bool(self.config.options.get("force_live"))
+        target = self.config.options.get("target")
+
         xml_path = self.config.options.get("xml_path")
-        if xml_path:
-            return Path(xml_path).read_text(encoding="utf-8")
+        if xml_path and not force_live:
+            path = Path(xml_path)
+            if not path.is_file():
+                raise FileNotFoundError(f"nmap xml_path not found: {path}")
+            return path.read_text(encoding="utf-8")
 
         xml_inline = self.config.options.get("xml")
-        if xml_inline:
+        if xml_inline and not force_live:
             return xml_inline
 
-        target = self.config.options.get("target")
         if not target:
-            raise ValueError("nmap requires target, xml_path, or xml; refusing to scan without a target")
+            raise ValueError(
+                "nmap requires --target, xml_path, or xml; refusing to scan without a target. "
+                "Example without nmap installed: set sources.nmap.xml_path to tests/fixtures/nmap_sample.xml"
+            )
 
-        args = ["nmap", "-oX", "-", "-sV", target]
+        nmap_bin = self.config.options.get("nmap_bin") or "nmap"
+        args = [nmap_bin, "-oX", "-", "-sV", str(target)]
         extra = self.config.options.get("extra_args") or []
         if isinstance(extra, str):
             extra = extra.split()
-        completed = subprocess.run(
-            [*args, *extra],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            completed = subprocess.run(
+                [*args, *extra],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                f"nmap binary not found ({nmap_bin!r}). Install it (e.g. `brew install nmap`) "
+                "or set sources.nmap.xml_path to a recorded scan such as "
+                "tests/fixtures/nmap_sample.xml"
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or "").strip()
+            raise RuntimeError(
+                f"nmap failed for target {target!r} (exit {exc.returncode})"
+                + (f": {detail}" if detail else "")
+            ) from exc
         return completed.stdout
 
 

@@ -1,0 +1,9 @@
+[
+  {
+    "id": "wazuh-alert-1",
+    "timestamp": "2026-12-10T12:02:00+00:00",
+    "rule": {"id": "5710", "level": 10, "description": "sshd brute force", "mitre": {"id": ["T1110"]}},
+    "agent": {"id": "001", "name": "macbook-pro", "ip": "192.168.1.10"},
+    "data": {"srcip": "192.168.1.10"}
+  }
+]

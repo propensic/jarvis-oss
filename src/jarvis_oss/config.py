@@ -41,9 +41,16 @@ def load_sources_config(path: str | Path) -> dict[str, SourceConfig]:
         configs[name] = SourceConfig(name=name, enabled=enabled, options=options)
     # stash graph settings on a synthetic key via options of a meta config if needed
     configs["__graph__"] = SourceConfig(name="__graph__", enabled=True, options=graph)
+    network = raw.get("network") or {}
+    configs["__network__"] = SourceConfig(name="__network__", enabled=True, options=network)
     return configs
 
 
 def graph_settings(configs: dict[str, SourceConfig]) -> dict[str, Any]:
     meta = configs.get("__graph__")
+    return dict(meta.options) if meta else {}
+
+
+def network_settings(configs: dict[str, SourceConfig]) -> dict[str, Any]:
+    meta = configs.get("__network__")
     return dict(meta.options) if meta else {}

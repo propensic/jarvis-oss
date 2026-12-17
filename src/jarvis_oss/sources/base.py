@@ -6,7 +6,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
-from jarvis_oss.graph.models import Observation
+from jarvis_oss.graph.models import DnsRecord, FlowRecord, HostSighting, Observation, SignalRecord
+
+VisibilityRecord = HostSighting | FlowRecord | DnsRecord | SignalRecord
 
 
 @dataclass
@@ -25,3 +27,14 @@ class DiscoverySource(ABC):
     @abstractmethod
     def discover(self) -> Iterator[Observation]:
         """Yield normalized observations. Must not write to the graph."""
+
+
+class VisibilitySource(ABC):
+    name: str
+
+    def __init__(self, config: SourceConfig) -> None:
+        self.config = config
+
+    @abstractmethod
+    def observe(self) -> Iterator[VisibilityRecord]:
+        """Yield normalized visibility records. Must not write to the graph."""

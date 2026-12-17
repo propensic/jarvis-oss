@@ -2,25 +2,45 @@
 
 from __future__ import annotations
 
+import copy
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
 from jarvis_oss.graph.models import (
+    AppliedRecord,
     Assertion,
     Asset,
     AssetSource,
     ChangeSet,
+    CommWith,
     ConflictPair,
     EdgeFact,
+    IngestCheckpoint,
+    QueriedName,
     RiskScore,
+    RiskSignal,
+    SentinelScore,
+    SignalOccurrence,
+    Unattributed,
+    dt_meta,
+    ensure_aware,
     normalize_key,
     normalize_mac,
     normalize_serial,
+    parse_event_time,
     utcnow,
 )
+
+
+def _parse_dt(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return ensure_aware(value)
+    if value in (None, ""):
+        return utcnow()
+    return parse_event_time(value)
 
 
 class GraphStore(ABC):
@@ -84,12 +104,20 @@ class InMemoryStore(GraphStore):
         self.conflicts: dict[str, list[ConflictPair]] = defaultdict(list)
         self.risks: dict[str, RiskScore] = {}
         self.possible_duplicates: set[tuple[str, str]] = set()
-        # secondary indexes
+        self.comm_with: dict[tuple, CommWith] = {}
+        self.queried: dict[tuple, QueriedName] = {}
+        self.signals: dict[str, RiskSignal] = {}
+        self.occurrences: dict[str, SignalOccurrence] = {}
+        self.sentinels: dict[str, SentinelScore] = {}
+        self.applied: dict[str, AppliedRecord] = {}
+        self.checkpoints: dict[str, IngestCheckpoint] = {}
+        self.unattributed: list[Unattributed] = []
         self._serial_index: dict[str, str] = {}
         self._mac_index: dict[str, str] = {}
         self._tag_index: dict[str, str] = {}
         self._hostname_site_index: dict[str, str] = {}
         self._ip_index: dict[str, set[str]] = defaultdict(set)
+        self._ingest_snapshot: dict[str, Any] | None = None
 
     def ensure_schema(self) -> None:
         return None
@@ -102,21 +130,24 @@ class InMemoryStore(GraphStore):
             existing = self.assets.get(asset.uid)
             if existing is None:
                 self.assets[asset.uid] = asset
-            elif asset.display_name:
-                existing.display_name = asset.display_name
+            else:
+                if asset.display_name:
+                    existing.display_name = asset.display_name
+                if asset.merged_into:
+                    existing.merged_into = asset.merged_into
 
         for src in changeset.asset_sources:
             self.asset_sources[src.key] = src
 
         for assertion in changeset.assertions:
-            # upsert by source+field+asset via uid stability from merge
             self.assertions[assertion.uid] = assertion
             self._index_assertion(assertion)
 
         for asset_uid, edge in changeset.edges:
-            self._upsert_edge(asset_uid, edge)
-            if edge.kind == "HAS_IP" and not edge.stale:
-                self._ip_index[edge.target_key].add(asset_uid)
+            if edge.kind == "HAS_IP":
+                self._upsert_has_ip(asset_uid, edge)
+            else:
+                self._upsert_edge(asset_uid, edge)
 
         for conflict in changeset.conflicts:
             asset_uid = self._asset_uid_for_assertion(conflict.left_uid) or self._asset_uid_for_assertion(
@@ -135,7 +166,11 @@ class InMemoryStore(GraphStore):
         for asset_uid, risk in changeset.risks:
             self.risks[asset_uid] = risk
 
+        for asset_uid, sentinel in changeset.sentinels:
+            self.sentinels[asset_uid] = sentinel
+
         self._rebuild_conflict_index_for(changeset.touched_asset_uids)
+        self._rebuild_ip_index()
 
     def _rebuild_conflict_index_for(self, asset_uids: Iterable[str]) -> None:
         for asset_uid in asset_uids:
@@ -165,6 +200,9 @@ class InMemoryStore(GraphStore):
     def _index_assertion(self, assertion: Assertion) -> None:
         if assertion.stale:
             return
+        asset = self.assets.get(assertion.asset_uid)
+        if asset and asset.merged_into:
+            return
         if assertion.field == "serial":
             serial = normalize_serial(assertion.value)
             if serial:
@@ -187,8 +225,106 @@ class InMemoryStore(GraphStore):
             if host:
                 key = f"{host}|{(normalize_key(site) or '')}"
                 self._hostname_site_index[key] = assertion.asset_uid
-                # also index hostname alone for lookups with site
                 self._hostname_site_index.setdefault(f"{host}|", assertion.asset_uid)
+
+    def _rebuild_indexes(self) -> None:
+        self._serial_index.clear()
+        self._mac_index.clear()
+        self._tag_index.clear()
+        self._hostname_site_index.clear()
+        for assertion in self.assertions.values():
+            self._index_assertion(assertion)
+        self._rebuild_ip_index()
+
+    def _rebuild_ip_index(self) -> None:
+        self._ip_index = defaultdict(set)
+        for asset_uid, edges in self.edges.items():
+            asset = self.assets.get(asset_uid)
+            if asset and asset.merged_into:
+                continue
+            for edge in edges:
+                if edge.kind == "HAS_IP" and not edge.stale and edge.interval_closed_at() is None:
+                    self._ip_index[edge.target_key].add(asset_uid)
+
+    def _ensure_has_ip_meta(self, edge: EdgeFact) -> None:
+        first = edge.interval_first_seen()
+        last = edge.interval_last_seen()
+        edge.meta["first_seen"] = dt_meta(first)
+        edge.meta["last_seen"] = dt_meta(last)
+        edge.observed_at = last
+        if edge.meta.get("mac"):
+            mac = normalize_mac(str(edge.meta["mac"]))
+            if mac:
+                edge.meta["mac"] = mac
+
+    def _upsert_has_ip(self, asset_uid: str, edge: EdgeFact) -> None:
+        self._ensure_has_ip_meta(edge)
+        edges = self.edges[asset_uid]
+        incoming_first = edge.interval_first_seen()
+        incoming_last = edge.interval_last_seen()
+        incoming_closed = edge.interval_closed_at()
+        matched_open = False
+        for i, existing in enumerate(edges):
+            if existing.kind != "HAS_IP" or existing.target_key != edge.target_key or existing.source != edge.source:
+                continue
+            if existing.interval_closed_at() is None and incoming_closed is None:
+                first = min(existing.interval_first_seen(), incoming_first)
+                last = max(existing.interval_last_seen(), incoming_last)
+                existing.meta["first_seen"] = dt_meta(first)
+                existing.meta["last_seen"] = dt_meta(last)
+                existing.observed_at = last
+                existing.stale = False
+                if edge.meta.get("mac"):
+                    existing.meta["mac"] = edge.meta.get("mac")
+                edges[i] = existing
+                matched_open = True
+                break
+            if existing.interval_first_seen() == incoming_first:
+                edges[i] = edge
+                return
+        if matched_open:
+            kept = False
+            collapsed: list[EdgeFact] = []
+            for existing in edges:
+                same_open = (
+                    existing.kind == "HAS_IP"
+                    and existing.target_key == edge.target_key
+                    and existing.source == edge.source
+                    and existing.interval_closed_at() is None
+                )
+                if same_open:
+                    if kept:
+                        continue
+                    kept = True
+                collapsed.append(existing)
+            self.edges[asset_uid] = collapsed
+            return
+        edges.append(edge)
+
+    def _collapse_open_has_ip(self) -> None:
+        for asset_uid, edges in list(self.edges.items()):
+            kept: dict[tuple[str, str], EdgeFact] = {}
+            collapsed: list[EdgeFact] = []
+            for edge in edges:
+                if edge.kind != "HAS_IP" or edge.interval_closed_at() is not None:
+                    collapsed.append(edge)
+                    continue
+                key = (edge.target_key, edge.source)
+                existing = kept.get(key)
+                if existing is None:
+                    kept[key] = edge
+                    collapsed.append(edge)
+                    continue
+                existing.meta["first_seen"] = dt_meta(
+                    min(existing.interval_first_seen(), edge.interval_first_seen())
+                )
+                existing.meta["last_seen"] = dt_meta(
+                    max(existing.interval_last_seen(), edge.interval_last_seen())
+                )
+                existing.observed_at = existing.interval_last_seen()
+                if edge.meta.get("mac") and not existing.meta.get("mac"):
+                    existing.meta["mac"] = edge.meta.get("mac")
+            self.edges[asset_uid] = collapsed
 
     def _upsert_edge(self, asset_uid: str, edge: EdgeFact) -> None:
         edges = self.edges[asset_uid]
@@ -206,42 +342,63 @@ class InMemoryStore(GraphStore):
         assertion = self.assertions.get(assertion_uid)
         return assertion.asset_uid if assertion else None
 
+    def resolve_uid(self, uid: str) -> str:
+        seen: set[str] = set()
+        current = uid
+        while current and current not in seen:
+            seen.add(current)
+            asset = self.assets.get(current)
+            if asset is None or not asset.merged_into:
+                return current
+            current = asset.merged_into
+        return current
+
     def get_asset(self, uid: str) -> Asset | None:
-        return self.assets.get(uid)
+        resolved = self.resolve_uid(uid)
+        return self.assets.get(resolved) or self.assets.get(uid)
 
     def list_assets(self) -> list[Asset]:
-        return list(self.assets.values())
+        return [a for a in self.assets.values() if not a.merged_into]
 
     def asset_sources_for(self, asset_uid: str) -> list[AssetSource]:
-        return [s for s in self.asset_sources.values() if s.asset_uid == asset_uid]
+        uid = self.resolve_uid(asset_uid)
+        return [s for s in self.asset_sources.values() if s.asset_uid == uid]
 
     def assertions_for(self, asset_uid: str, *, include_stale: bool = False) -> list[Assertion]:
+        uid = self.resolve_uid(asset_uid)
         return [
             a
             for a in self.assertions.values()
-            if a.asset_uid == asset_uid and (include_stale or not a.stale)
+            if a.asset_uid == uid and (include_stale or not a.stale)
         ]
 
     def edges_for(self, asset_uid: str, *, include_stale: bool = False) -> list[EdgeFact]:
-        return [e for e in self.edges.get(asset_uid, []) if include_stale or not e.stale]
+        uid = self.resolve_uid(asset_uid)
+        return [e for e in self.edges.get(uid, []) if include_stale or not e.stale]
 
     def conflicts_for(self, asset_uid: str) -> list[ConflictPair]:
-        return list(self.conflicts.get(asset_uid, []))
+        return list(self.conflicts.get(self.resolve_uid(asset_uid), []))
 
     def risk_for(self, asset_uid: str) -> RiskScore | None:
-        return self.risks.get(asset_uid)
+        return self.risks.get(self.resolve_uid(asset_uid))
+
+    def sentinel_for(self, asset_uid: str) -> SentinelScore | None:
+        return self.sentinels.get(self.resolve_uid(asset_uid))
 
     def find_asset_by_serial(self, serial: str) -> str | None:
         key = normalize_serial(serial)
-        return self._serial_index.get(key) if key else None
+        found = self._serial_index.get(key) if key else None
+        return self.resolve_uid(found) if found else None
 
     def find_asset_by_mac(self, mac: str) -> str | None:
         key = normalize_mac(mac)
-        return self._mac_index.get(key) if key else None
+        found = self._mac_index.get(key) if key else None
+        return self.resolve_uid(found) if found else None
 
     def find_asset_by_asset_tag(self, tag: str) -> str | None:
         key = normalize_key(tag)
-        return self._tag_index.get(key) if key else None
+        found = self._tag_index.get(key) if key else None
+        return self.resolve_uid(found) if found else None
 
     def find_asset_by_hostname_site(self, hostname: str, site: str | None) -> str | None:
         host = normalize_key(hostname)
@@ -250,20 +407,215 @@ class InMemoryStore(GraphStore):
         site_key = normalize_key(site) or ""
         found = self._hostname_site_index.get(f"{host}|{site_key}")
         if found:
-            return found
+            return self.resolve_uid(found)
         if site_key:
             return None
-        return self._hostname_site_index.get(f"{host}|")
+        found = self._hostname_site_index.get(f"{host}|")
+        return self.resolve_uid(found) if found else None
 
     def find_assets_by_ip(self, ip: str) -> list[str]:
         return sorted(self._ip_index.get(ip, set()))
 
     def get_asset_source(self, key: str) -> AssetSource | None:
-        return self.asset_sources.get(key)
+        src = self.asset_sources.get(key)
+        if src is None:
+            return None
+        src.asset_uid = self.resolve_uid(src.asset_uid)
+        return src
 
     def snapshot_view(self) -> InMemoryStore:
-        """Return self — merge reads through GraphStore interface."""
         return self
+
+    def has_applied(self, record_id: str) -> bool:
+        return record_id in self.applied
+
+    def begin_ingest(self) -> None:
+        self._ingest_snapshot = self._capture()
+
+    def abort_ingest(self) -> None:
+        if self._ingest_snapshot is None:
+            return
+        self._restore(self._ingest_snapshot)
+        self._ingest_snapshot = None
+
+    def commit_applied(self, record: AppliedRecord) -> None:
+        if record.id in self.applied:
+            raise RuntimeError(f"record already applied: {record.id}")
+        self.applied[record.id] = record
+
+    def _capture(self) -> dict[str, Any]:
+        return {
+            "assets": copy.deepcopy(self.assets),
+            "asset_sources": copy.deepcopy(self.asset_sources),
+            "assertions": copy.deepcopy(self.assertions),
+            "edges": copy.deepcopy(self.edges),
+            "conflicts": copy.deepcopy(self.conflicts),
+            "risks": copy.deepcopy(self.risks),
+            "possible_duplicates": copy.deepcopy(self.possible_duplicates),
+            "comm_with": copy.deepcopy(self.comm_with),
+            "queried": copy.deepcopy(self.queried),
+            "signals": copy.deepcopy(self.signals),
+            "occurrences": copy.deepcopy(self.occurrences),
+            "sentinels": copy.deepcopy(self.sentinels),
+            "applied": copy.deepcopy(self.applied),
+            "checkpoints": copy.deepcopy(self.checkpoints),
+            "unattributed": copy.deepcopy(self.unattributed),
+        }
+
+    def _restore(self, snap: dict[str, Any]) -> None:
+        self.assets = snap["assets"]
+        self.asset_sources = snap["asset_sources"]
+        self.assertions = snap["assertions"]
+        self.edges = snap["edges"]
+        self.conflicts = snap["conflicts"]
+        self.risks = snap["risks"]
+        self.possible_duplicates = snap["possible_duplicates"]
+        self.comm_with = snap["comm_with"]
+        self.queried = snap["queried"]
+        self.signals = snap["signals"]
+        self.occurrences = snap["occurrences"]
+        self.sentinels = snap["sentinels"]
+        self.applied = snap["applied"]
+        self.checkpoints = snap["checkpoints"]
+        self.unattributed = snap["unattributed"]
+        self._rebuild_indexes()
+
+    def close_ip_conflicts(
+        self,
+        ip: str,
+        holder_uid: str,
+        at: datetime,
+        mac: str | None = None,
+    ) -> None:
+        holder_uid = self.resolve_uid(holder_uid)
+        mac_norm = normalize_mac(mac)
+        for asset_uid, edges in self.edges.items():
+            resolved = self.resolve_uid(asset_uid)
+            if resolved == holder_uid:
+                continue
+            for edge in edges:
+                if edge.kind != "HAS_IP" or edge.target_key != ip:
+                    continue
+                if edge.interval_closed_at() is not None:
+                    continue
+                other_mac = edge.observing_mac()
+                if mac_norm and other_mac and mac_norm == other_mac and resolved == holder_uid:
+                    continue
+                edge.meta["closed_at"] = dt_meta(at)
+                edge.stale = True
+        self._rebuild_ip_index()
+
+    def close_missing_ips(self, asset_uid: str, source: str, current_ips: set[str], at: datetime) -> None:
+        uid = self.resolve_uid(asset_uid)
+        for edge in self.edges.get(uid, []):
+            if edge.kind != "HAS_IP" or edge.source != source:
+                continue
+            if edge.interval_closed_at() is not None:
+                continue
+            if edge.target_key not in current_ips:
+                edge.meta["closed_at"] = dt_meta(at)
+                edge.stale = True
+        self._rebuild_ip_index()
+
+    def covering_assets(
+        self,
+        ip: str,
+        at: datetime,
+        *,
+        ip_hold: timedelta,
+    ) -> list[tuple[str, str | None]]:
+        at = ensure_aware(at)
+        found: list[tuple[str, str | None]] = []
+        seen: set[str] = set()
+        historical: list[tuple[str, str | None]] = []
+        open_backfill: list[tuple[str, str | None, datetime]] = []
+        for asset_uid, edges in self.edges.items():
+            uid = self.resolve_uid(asset_uid)
+            asset = self.assets.get(uid)
+            if asset and asset.merged_into:
+                continue
+            for edge in edges:
+                if edge.kind != "HAS_IP" or edge.target_key != ip:
+                    continue
+                first = ensure_aware(edge.interval_first_seen())
+                last = ensure_aware(edge.interval_last_seen())
+                closed = edge.interval_closed_at()
+                end = ensure_aware(closed) if closed is not None else last + ip_hold
+                mac = edge.observing_mac()
+                if first <= at <= end:
+                    historical.append((uid, mac))
+                elif closed is None and at < first:
+                    open_backfill.append((uid, mac, first))
+        for uid, mac in historical:
+            if uid not in seen:
+                seen.add(uid)
+                found.append((uid, mac))
+        # Discovery often stamps first_seen at ingest time. If no interval covers T,
+        # a unique still-open holder may backfill, but never across a conflicting history.
+        if not found:
+            unique_open = []
+            seen_open: set[str] = set()
+            for uid, mac, _first in open_backfill:
+                if uid not in seen_open:
+                    seen_open.add(uid)
+                    unique_open.append((uid, mac))
+            if len(unique_open) == 1:
+                found = unique_open
+            elif len(unique_open) > 1:
+                found = unique_open
+        return found
+
+    def comm_for(self, asset_uid: str) -> list[CommWith]:
+        uid = self.resolve_uid(asset_uid)
+        rows = []
+        for comm in self.comm_with.values():
+            if comm.src_uid == uid or (comm.dst_kind == "asset" and comm.dst_key == uid):
+                rows.append(comm)
+        return rows
+
+    def queried_for(self, asset_uid: str) -> list[QueriedName]:
+        uid = self.resolve_uid(asset_uid)
+        return [q for q in self.queried.values() if q.asset_uid == uid]
+
+    def signals_for(self, asset_uid: str, *, include_closed: bool = False) -> list[RiskSignal]:
+        uid = self.resolve_uid(asset_uid)
+        rows = [s for s in self.signals.values() if s.asset_uid == uid]
+        if include_closed:
+            return rows
+        return [s for s in rows if s.status == "open"]
+
+    def occurrences_for(self, signal_uid: str) -> list[SignalOccurrence]:
+        return [o for o in self.occurrences.values() if o.signal_uid == signal_uid]
+
+    def upsert_comm(self, comm: CommWith) -> None:
+        existing = self.comm_with.get(comm.key)
+        if existing is None:
+            self.comm_with[comm.key] = comm
+            return
+        existing.conn_count += comm.conn_count
+        existing.bytes_orig += comm.bytes_orig
+        existing.bytes_resp += comm.bytes_resp
+        existing.first_seen = min(ensure_aware(existing.first_seen), ensure_aware(comm.first_seen))
+        existing.last_seen = max(ensure_aware(existing.last_seen), ensure_aware(comm.last_seen))
+        for item in comm.evidence:
+            if item not in existing.evidence:
+                existing.evidence.append(item)
+        existing.evidence = existing.evidence[-5:]
+
+    def upsert_queried(self, row: QueriedName) -> None:
+        existing = self.queried.get(row.key)
+        if existing is None:
+            self.queried[row.key] = row
+            return
+        existing.count += row.count
+        existing.first_seen = min(ensure_aware(existing.first_seen), ensure_aware(row.first_seen))
+        existing.last_seen = max(ensure_aware(existing.last_seen), ensure_aware(row.last_seen))
+
+    def put_checkpoint(self, checkpoint: IngestCheckpoint) -> None:
+        self.checkpoints[checkpoint.key] = checkpoint
+
+    def get_checkpoint(self, source: str, stream: str) -> IngestCheckpoint | None:
+        return self.checkpoints.get(f"{source}:{stream}")
 
 
 class Neo4jStore(GraphStore):
@@ -287,129 +639,540 @@ class Neo4jStore(GraphStore):
         ]
         with self._driver.session() as session:
             for statement in statements:
-                # strip leading comment lines
                 lines = [ln for ln in statement.splitlines() if not ln.strip().startswith("//")]
                 cypher = "\n".join(lines).strip()
                 if cypher:
                     session.run(cypher)
         self._memory.ensure_schema()
+        self._migrate_legacy_graph()
 
     def close(self) -> None:
         self._driver.close()
 
+    def _migrate_legacy_graph(self) -> None:
+        """Backfill Fragment 1 HAS_IP edges so Fragment 2 interval reads work."""
+        with self._driver.session() as session:
+            _labels, rels = self._catalog(session)
+            if "HAS_IP" not in rels:
+                return
+            session.run(
+                """
+                MATCH (:Asset)-[r:HAS_IP]->(:IpAddress)
+                WITH r, properties(r) AS props
+                SET r.first_seen = coalesce(props.first_seen, props.observed_at),
+                    r.last_seen = coalesce(props.last_seen, props.observed_at)
+                """
+            )
+            grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+            for record in session.run(
+                """
+                MATCH (a:Asset)-[r:HAS_IP]->(i:IpAddress)
+                RETURN elementId(r) AS eid, a.uid AS uid, i.value AS ip, properties(r) AS props
+                """
+            ):
+                props = dict(record["props"] or {})
+                if props.get("closed_at"):
+                    continue
+                grouped[(record["uid"], record["ip"], str(props.get("source") or ""))].append(
+                    {"eid": record["eid"], "props": props}
+                )
+            for rows in grouped.values():
+                if len(rows) < 2:
+                    continue
+                rows.sort(key=lambda row: str(row["props"].get("first_seen") or row["props"].get("observed_at") or ""))
+                keeper = rows[0]
+                last_seen = max(
+                    str(row["props"].get("last_seen") or row["props"].get("observed_at") or "") for row in rows
+                )
+                session.run(
+                    """
+                    MATCH ()-[r:HAS_IP]->()
+                    WHERE elementId(r) = $eid
+                    SET r.last_seen = $last_seen, r.observed_at = $last_seen
+                    """,
+                    eid=keeper["eid"],
+                    last_seen=last_seen,
+                )
+                session.run(
+                    """
+                    MATCH ()-[r:HAS_IP]->()
+                    WHERE elementId(r) IN $eids
+                    DELETE r
+                    """,
+                    eids=[row["eid"] for row in rows[1:]],
+                )
+
+    def _catalog(self, session: Any) -> tuple[set[str], set[str]]:
+        labels = {record["label"] for record in session.run("CALL db.labels() YIELD label RETURN label")}
+        rels = {
+            record["relationshipType"]
+            for record in session.run("CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType")
+        }
+        return labels, rels
+
     def apply(self, changeset: ChangeSet) -> None:
         self._memory.apply(changeset)
         with self._driver.session() as session:
-            for asset in changeset.assets:
-                session.run(
-                    """
-                    MERGE (a:Asset {uid: $uid})
-                    ON CREATE SET a.created_at = $created_at
-                    SET a.display_name = coalesce($display_name, a.display_name)
-                    """,
-                    uid=asset.uid,
-                    created_at=asset.created_at.isoformat(),
-                    display_name=asset.display_name,
-                )
-            for src in changeset.asset_sources:
-                session.run(
-                    """
-                    MERGE (s:AssetSource {key: $key})
-                    SET s.source = $source,
-                        s.source_id = $source_id,
-                        s.last_seen = $last_seen,
-                        s.stale = $stale
-                    WITH s
-                    MATCH (a:Asset {uid: $asset_uid})
-                    MERGE (s)-[:DESCRIBES]->(a)
-                    """,
-                    key=src.key,
-                    source=src.source,
-                    source_id=src.source_id,
-                    last_seen=src.last_seen.isoformat(),
-                    stale=src.stale,
-                    asset_uid=src.asset_uid,
-                )
-            for assertion in changeset.assertions:
-                session.run(
-                    """
-                    MERGE (x:Assertion {uid: $uid})
-                    SET x.field = $field,
-                        x.value = $value,
-                        x.source = $source,
-                        x.observed_at = $observed_at,
-                        x.stale = $stale,
-                        x.asset_source_key = $asset_source_key
-                    WITH x
-                    MATCH (a:Asset {uid: $asset_uid})
-                    MATCH (s:AssetSource {key: $asset_source_key})
-                    MERGE (x)-[:ABOUT]->(a)
-                    MERGE (s)-[:ASSERTS]->(x)
-                    """,
-                    uid=assertion.uid,
-                    field=assertion.field,
-                    value=assertion.value,
-                    source=assertion.source,
-                    observed_at=assertion.observed_at.isoformat(),
-                    stale=assertion.stale,
-                    asset_source_key=assertion.asset_source_key,
-                    asset_uid=assertion.asset_uid,
-                )
-            for asset_uid, edge in changeset.edges:
-                self._write_edge(session, asset_uid, edge)
-            for conflict in changeset.conflicts:
-                session.run(
-                    """
-                    MATCH (l:Assertion {uid: $left})
-                    MATCH (r:Assertion {uid: $right})
-                    MERGE (l)-[c:CONFLICTS_WITH]->(r)
-                    SET c.field = $field
-                    """,
-                    left=conflict.left_uid,
-                    right=conflict.right_uid,
-                    field=conflict.field,
-                )
-            for left, right in changeset.possible_duplicates:
-                session.run(
-                    """
-                    MATCH (a:Asset {uid: $left})
-                    MATCH (b:Asset {uid: $right})
-                    MERGE (a)-[:POSSIBLE_DUPLICATE]->(b)
-                    """,
-                    left=left,
-                    right=right,
-                )
-            for asset_uid, risk in changeset.risks:
-                session.run(
-                    """
-                    MATCH (a:Asset {uid: $asset_uid})
-                    MERGE (r:RiskScore {asset_uid: $asset_uid})
-                    SET r.score = $score,
-                        r.reasons = $reasons,
-                        r.computed_at = $computed_at
-                    MERGE (a)-[:HAS_RISK]->(r)
-                    """,
-                    asset_uid=asset_uid,
-                    score=risk.score,
-                    reasons=risk.reasons,
-                    computed_at=risk.computed_at.isoformat(),
-                )
+            self._write_changeset(session, changeset)
 
-    def _write_edge(self, session: Any, asset_uid: str, edge: EdgeFact) -> None:
-        if edge.kind == "HAS_IP":
+    def _write_changeset(self, session: Any, changeset: ChangeSet) -> None:
+        for asset in changeset.assets:
+            session.run(
+                """
+                MERGE (a:Asset {uid: $uid})
+                ON CREATE SET a.created_at = $created_at
+                SET a.display_name = coalesce($display_name, a.display_name),
+                    a.merged_into = $merged_into
+                """,
+                uid=asset.uid,
+                created_at=asset.created_at.isoformat(),
+                display_name=asset.display_name,
+                merged_into=asset.merged_into,
+            )
+        for src in changeset.asset_sources:
+            session.run(
+                """
+                MERGE (s:AssetSource {key: $key})
+                SET s.source = $source,
+                    s.source_id = $source_id,
+                    s.last_seen = $last_seen,
+                    s.stale = $stale
+                WITH s
+                MATCH (a:Asset {uid: $asset_uid})
+                OPTIONAL MATCH (s)-[old:DESCRIBES]->(:Asset)
+                DELETE old
+                MERGE (s)-[:DESCRIBES]->(a)
+                """,
+                key=src.key,
+                source=src.source,
+                source_id=src.source_id,
+                last_seen=src.last_seen.isoformat(),
+                stale=src.stale,
+                asset_uid=src.asset_uid,
+            )
+        for assertion in changeset.assertions:
+            session.run(
+                """
+                MERGE (x:Assertion {uid: $uid})
+                SET x.field = $field,
+                    x.value = $value,
+                    x.source = $source,
+                    x.observed_at = $observed_at,
+                    x.stale = $stale,
+                    x.asset_source_key = $asset_source_key
+                WITH x
+                MATCH (a:Asset {uid: $asset_uid})
+                MATCH (s:AssetSource {key: $asset_source_key})
+                OPTIONAL MATCH (x)-[old:ABOUT]->(:Asset)
+                DELETE old
+                MERGE (x)-[:ABOUT]->(a)
+                MERGE (s)-[:ASSERTS]->(x)
+                """,
+                uid=assertion.uid,
+                field=assertion.field,
+                value=assertion.value,
+                source=assertion.source,
+                observed_at=assertion.observed_at.isoformat(),
+                stale=assertion.stale,
+                asset_source_key=assertion.asset_source_key,
+                asset_uid=assertion.asset_uid,
+            )
+        for asset_uid, edge in changeset.edges:
+            self._write_edge(session, asset_uid, edge)
+        for conflict in changeset.conflicts:
+            session.run(
+                """
+                MATCH (l:Assertion {uid: $left})
+                MATCH (r:Assertion {uid: $right})
+                MERGE (l)-[c:CONFLICTS_WITH]->(r)
+                SET c.field = $field
+                """,
+                left=conflict.left_uid,
+                right=conflict.right_uid,
+                field=conflict.field,
+            )
+        for left, right in changeset.possible_duplicates:
+            session.run(
+                """
+                MATCH (a:Asset {uid: $left})
+                MATCH (b:Asset {uid: $right})
+                MERGE (a)-[:POSSIBLE_DUPLICATE]->(b)
+                """,
+                left=left,
+                right=right,
+            )
+        for asset_uid, risk in changeset.risks:
             session.run(
                 """
                 MATCH (a:Asset {uid: $asset_uid})
-                MERGE (i:IpAddress {value: $value})
-                MERGE (a)-[r:HAS_IP {source: $source}]->(i)
-                SET r.observed_at = $observed_at, r.stale = $stale
+                MERGE (r:RiskScore {asset_uid: $asset_uid})
+                SET r.score = $score,
+                    r.reasons = $reasons,
+                    r.computed_at = $computed_at
+                MERGE (a)-[:HAS_RISK]->(r)
+                """,
+                asset_uid=asset_uid,
+                score=risk.score,
+                reasons=risk.reasons,
+                computed_at=risk.computed_at.isoformat(),
+            )
+        for asset_uid, sentinel in changeset.sentinels:
+            self._write_sentinel(session, asset_uid, sentinel)
+
+    def apply_visibility_tx(self, mutator) -> bool:
+        """Apply one ingest record atomically in memory and Neo4j."""
+        self._memory.begin_ingest()
+        try:
+            applied = mutator(self._memory)
+            if not applied:
+                self._memory.abort_ingest()
+                return False
+
+            def _write(tx: Any) -> None:
+                self._write_visibility_state(tx, self._memory)
+
+            with self._driver.session() as session:
+                session.execute_write(_write)
+            self._memory._ingest_snapshot = None
+            return True
+        except Exception:
+            self._memory.abort_ingest()
+            raise
+
+    def sync_memory(self) -> None:
+        def _write(tx: Any) -> None:
+            self._write_visibility_state(tx, self._memory)
+
+        with self._driver.session() as session:
+            session.execute_write(_write)
+
+    def _write_visibility_state(self, tx: Any, mem: InMemoryStore) -> None:
+        for asset in mem.assets.values():
+            tx.run(
+                """
+                MERGE (a:Asset {uid: $uid})
+                ON CREATE SET a.created_at = $created_at
+                SET a.display_name = coalesce($display_name, a.display_name),
+                    a.merged_into = $merged_into
+                """,
+                uid=asset.uid,
+                created_at=asset.created_at.isoformat(),
+                display_name=asset.display_name,
+                merged_into=asset.merged_into,
+            )
+        for src in mem.asset_sources.values():
+            tx.run(
+                """
+                MERGE (s:AssetSource {key: $key})
+                SET s.source = $source, s.source_id = $source_id,
+                    s.last_seen = $last_seen, s.stale = $stale
+                WITH s
+                MATCH (a:Asset {uid: $asset_uid})
+                OPTIONAL MATCH (s)-[old:DESCRIBES]->(:Asset)
+                DELETE old
+                MERGE (s)-[:DESCRIBES]->(a)
+                """,
+                key=src.key,
+                source=src.source,
+                source_id=src.source_id,
+                last_seen=src.last_seen.isoformat(),
+                stale=src.stale,
+                asset_uid=src.asset_uid,
+            )
+        for assertion in mem.assertions.values():
+            tx.run(
+                """
+                MERGE (x:Assertion {uid: $uid})
+                SET x.field = $field, x.value = $value, x.source = $source,
+                    x.observed_at = $observed_at, x.stale = $stale,
+                    x.asset_source_key = $asset_source_key
+                WITH x
+                MATCH (a:Asset {uid: $asset_uid})
+                MATCH (s:AssetSource {key: $asset_source_key})
+                OPTIONAL MATCH (x)-[old:ABOUT]->(:Asset)
+                DELETE old
+                MERGE (x)-[:ABOUT]->(a)
+                MERGE (s)-[:ASSERTS]->(x)
+                """,
+                uid=assertion.uid,
+                field=assertion.field,
+                value=assertion.value,
+                source=assertion.source,
+                observed_at=assertion.observed_at.isoformat(),
+                stale=assertion.stale,
+                asset_source_key=assertion.asset_source_key,
+                asset_uid=assertion.asset_uid,
+            )
+        for asset_uid, edges in mem.edges.items():
+            for edge in edges:
+                self._write_edge(tx, asset_uid, edge)
+        for comm in mem.comm_with.values():
+            self._write_comm(tx, comm)
+        for row in mem.queried.values():
+            tx.run(
+                """
+                MATCH (a:Asset {uid: $asset_uid})
+                MERGE (d:DnsName {value: $name})
+                MERGE (a)-[r:QUERIED {source: $source}]->(d)
+                SET r.count = $count, r.first_seen = $first_seen, r.last_seen = $last_seen
+                """,
+                asset_uid=row.asset_uid,
+                name=row.name,
+                source=row.source,
+                count=row.count,
+                first_seen=row.first_seen.isoformat(),
+                last_seen=row.last_seen.isoformat(),
+            )
+        for signal in mem.signals.values():
+            tx.run(
+                """
+                MERGE (s:RiskSignal {uid: $uid})
+                SET s.source = $source, s.status = $status, s.opened_at = $opened_at,
+                    s.last_seen = $last_seen, s.title = $title, s.severity = $severity,
+                    s.high_severity = $high_severity, s.resolved_at = $resolved_at,
+                    s.expired_at = $expired_at
+                WITH s
+                MATCH (a:Asset {uid: $asset_uid})
+                OPTIONAL MATCH (:Asset)-[old:HAS_SIGNAL]->(s)
+                DELETE old
+                MERGE (a)-[:HAS_SIGNAL]->(s)
+                """,
+                uid=signal.uid,
+                source=signal.source,
+                status=signal.status,
+                opened_at=signal.opened_at.isoformat(),
+                last_seen=signal.last_seen.isoformat(),
+                title=signal.title,
+                severity=signal.severity,
+                high_severity=signal.high_severity,
+                resolved_at=signal.resolved_at.isoformat() if signal.resolved_at else None,
+                expired_at=signal.expired_at.isoformat() if signal.expired_at else None,
+                asset_uid=signal.asset_uid,
+            )
+        for occ in mem.occurrences.values():
+            tx.run(
+                """
+                MERGE (o:SignalOccurrence {uid: $uid})
+                SET o.source = $source, o.status = $status, o.observed_at = $observed_at,
+                    o.title = $title
+                WITH o
+                MATCH (s:RiskSignal {uid: $signal_uid})
+                MERGE (s)-[:HAS_OCCURRENCE]->(o)
+                """,
+                uid=occ.uid,
+                source=occ.source,
+                status=occ.status,
+                observed_at=occ.observed_at.isoformat(),
+                title=occ.title,
+                signal_uid=occ.signal_uid,
+            )
+        for record in mem.applied.values():
+            tx.run(
+                """
+                MERGE (r:AppliedRecord {id: $id})
+                SET r.source = $source, r.event_time = $event_time
+                """,
+                id=record.id,
+                source=record.source,
+                event_time=record.event_time.isoformat(),
+            )
+        for asset_uid, sentinel in mem.sentinels.items():
+            self._write_sentinel(tx, asset_uid, sentinel)
+        for asset_uid, risk in mem.risks.items():
+            tx.run(
+                """
+                MATCH (a:Asset {uid: $asset_uid})
+                MERGE (r:RiskScore {asset_uid: $asset_uid})
+                SET r.score = $score, r.reasons = $reasons, r.computed_at = $computed_at
+                MERGE (a)-[:HAS_RISK]->(r)
+                """,
+                asset_uid=asset_uid,
+                score=risk.score,
+                reasons=risk.reasons,
+                computed_at=risk.computed_at.isoformat(),
+            )
+
+    def write_checkpoint(self, checkpoint: IngestCheckpoint) -> None:
+        self._memory.put_checkpoint(checkpoint)
+        with self._driver.session() as session:
+            session.run(
+                """
+                MERGE (c:IngestCheckpoint {key: $key})
+                SET c.source = $source, c.stream = $stream, c.path = $path,
+                    c.inode = $inode, c.offset = $offset, c.last_event_ts = $last_event_ts,
+                    c.cursor = $cursor, c.last_id = $last_id
+                """,
+                key=checkpoint.key,
+                source=checkpoint.source,
+                stream=checkpoint.stream,
+                path=checkpoint.path,
+                inode=checkpoint.inode,
+                offset=checkpoint.offset,
+                last_event_ts=checkpoint.last_event_ts.isoformat() if checkpoint.last_event_ts else None,
+                cursor=checkpoint.cursor,
+                last_id=checkpoint.last_id,
+            )
+
+    def _write_sentinel(self, session: Any, asset_uid: str, sentinel: SentinelScore) -> None:
+        session.run(
+            """
+            MATCH (a:Asset {uid: $asset_uid})
+            MERGE (s:SentinelScore {asset_uid: $asset_uid})
+            SET s.score = $score, s.reasons = $reasons, s.computed_at = $computed_at
+            MERGE (a)-[:HAS_SENTINEL]->(s)
+            """,
+            asset_uid=asset_uid,
+            score=sentinel.score,
+            reasons=sentinel.reasons,
+            computed_at=sentinel.computed_at.isoformat(),
+        )
+
+    def _write_comm(self, session: Any, comm: CommWith) -> None:
+        if comm.dst_kind == "asset":
+            session.run(
+                """
+                MATCH (src:Asset {uid: $src})
+                MATCH (dst:Asset {uid: $dst})
+                MERGE (src)-[r:COMM_WITH {proto: $proto, service: $service, dst_port: $dst_port, source: $source}]->(dst)
+                SET r.conn_count = $conn_count, r.bytes_orig = $bytes_orig, r.bytes_resp = $bytes_resp,
+                    r.first_seen = $first_seen, r.last_seen = $last_seen, r.evidence = $evidence
+                """,
+                src=comm.src_uid,
+                dst=comm.dst_key,
+                proto=comm.proto,
+                service=comm.service,
+                dst_port=comm.dst_port,
+                source=comm.source,
+                conn_count=comm.conn_count,
+                bytes_orig=comm.bytes_orig,
+                bytes_resp=comm.bytes_resp,
+                first_seen=comm.first_seen.isoformat(),
+                last_seen=comm.last_seen.isoformat(),
+                evidence=comm.evidence,
+            )
+        else:
+            session.run(
+                """
+                MATCH (src:Asset {uid: $src})
+                MERGE (dst:IpAddress {value: $dst})
+                MERGE (src)-[r:COMM_WITH {proto: $proto, service: $service, dst_port: $dst_port, source: $source}]->(dst)
+                SET r.conn_count = $conn_count, r.bytes_orig = $bytes_orig, r.bytes_resp = $bytes_resp,
+                    r.first_seen = $first_seen, r.last_seen = $last_seen, r.evidence = $evidence
+                """,
+                src=comm.src_uid,
+                dst=comm.dst_key,
+                proto=comm.proto,
+                service=comm.service,
+                dst_port=comm.dst_port,
+                source=comm.source,
+                conn_count=comm.conn_count,
+                bytes_orig=comm.bytes_orig,
+                bytes_resp=comm.bytes_resp,
+                first_seen=comm.first_seen.isoformat(),
+                last_seen=comm.last_seen.isoformat(),
+                evidence=comm.evidence,
+            )
+
+    def _write_has_ip(self, session: Any, asset_uid: str, edge: EdgeFact) -> None:
+        session.run(
+            """
+            MATCH (a:Asset {uid: $asset_uid})
+            MERGE (i:IpAddress {value: $value})
+            """,
+            asset_uid=asset_uid,
+            value=edge.target_key,
+        )
+        first_seen = edge.interval_first_seen().isoformat()
+        last_seen = edge.interval_last_seen().isoformat()
+        closed_at = edge.interval_closed_at().isoformat() if edge.interval_closed_at() else None
+        rows = list(
+            session.run(
+                """
+                MATCH (a:Asset {uid: $asset_uid})-[r:HAS_IP]->(i:IpAddress {value: $value})
+                WHERE properties(r).source = $source
+                RETURN elementId(r) AS eid, properties(r) AS props
                 """,
                 asset_uid=asset_uid,
                 value=edge.target_key,
                 source=edge.source,
-                observed_at=edge.observed_at.isoformat(),
-                stale=edge.stale,
             )
+        )
+        match_id = None
+        extra_open: list[str] = []
+        for record in rows:
+            props = dict(record["props"] or {})
+            if props.get("first_seen") == first_seen:
+                match_id = record["eid"]
+                break
+        if match_id is None and closed_at is None:
+            opens = [record for record in rows if not dict(record["props"] or {}).get("closed_at")]
+            if opens:
+                opens.sort(
+                    key=lambda record: str(
+                        dict(record["props"] or {}).get("first_seen")
+                        or dict(record["props"] or {}).get("observed_at")
+                        or ""
+                    )
+                )
+                match_id = opens[0]["eid"]
+                extra_open = [record["eid"] for record in opens[1:]]
+        params = {
+            "first_seen": first_seen,
+            "last_seen": last_seen,
+            "observed_at": edge.observed_at.isoformat(),
+            "closed_at": closed_at,
+            "mac": edge.observing_mac(),
+            "stale": edge.stale,
+            "source": edge.source,
+        }
+        if match_id is None:
+            session.run(
+                """
+                MATCH (a:Asset {uid: $asset_uid})
+                MATCH (i:IpAddress {value: $value})
+                CREATE (a)-[r:HAS_IP {source: $source}]->(i)
+                SET r.first_seen = $first_seen,
+                    r.last_seen = $last_seen,
+                    r.observed_at = $observed_at,
+                    r.closed_at = $closed_at,
+                    r.mac = $mac,
+                    r.stale = $stale
+                """,
+                asset_uid=asset_uid,
+                value=edge.target_key,
+                **params,
+            )
+            return
+        session.run(
+            """
+            MATCH ()-[r:HAS_IP]->()
+            WHERE elementId(r) = $eid
+            SET r.first_seen = CASE
+                    WHEN properties(r).first_seen IS NULL OR properties(r).first_seen > $first_seen THEN $first_seen
+                    ELSE properties(r).first_seen
+                END,
+                r.last_seen = $last_seen,
+                r.observed_at = $observed_at,
+                r.closed_at = $closed_at,
+                r.mac = coalesce($mac, properties(r).mac),
+                r.stale = $stale
+            """,
+            eid=match_id,
+            **params,
+        )
+        if extra_open:
+            session.run(
+                """
+                MATCH ()-[r:HAS_IP]->()
+                WHERE elementId(r) IN $eids
+                DELETE r
+                """,
+                eids=extra_open,
+            )
+
+    def _write_edge(self, session: Any, asset_uid: str, edge: EdgeFact) -> None:
+        if edge.kind == "HAS_IP":
+            self._write_has_ip(session, asset_uid, edge)
         elif edge.kind == "IN_SEGMENT":
             session.run(
                 """
@@ -519,73 +1282,321 @@ class Neo4jStore(GraphStore):
     def get_asset_source(self, key: str) -> AssetSource | None:
         return self._memory.get_asset_source(key)
 
+    def resolve_uid(self, uid: str) -> str:
+        return self._memory.resolve_uid(uid)
+
+    def sentinel_for(self, asset_uid: str) -> SentinelScore | None:
+        return self._memory.sentinel_for(asset_uid)
+
+    def has_applied(self, record_id: str) -> bool:
+        return self._memory.has_applied(record_id)
+
+    def covering_assets(self, ip: str, at: datetime, *, ip_hold: timedelta) -> list[tuple[str, str | None]]:
+        return self._memory.covering_assets(ip, at, ip_hold=ip_hold)
+
+    def comm_for(self, asset_uid: str) -> list[CommWith]:
+        return self._memory.comm_for(asset_uid)
+
+    def queried_for(self, asset_uid: str) -> list[QueriedName]:
+        return self._memory.queried_for(asset_uid)
+
+    def signals_for(self, asset_uid: str, *, include_closed: bool = False) -> list[RiskSignal]:
+        return self._memory.signals_for(asset_uid, include_closed=include_closed)
+
+    def occurrences_for(self, signal_uid: str) -> list[SignalOccurrence]:
+        return self._memory.occurrences_for(signal_uid)
+
+    def close_ip_conflicts(self, ip: str, holder_uid: str, at: datetime, mac: str | None = None) -> None:
+        self._memory.close_ip_conflicts(ip, holder_uid, at, mac)
+        self._flush_has_ip()
+
+    def close_missing_ips(self, asset_uid: str, source: str, current_ips: set[str], at: datetime) -> None:
+        self._memory.close_missing_ips(asset_uid, source, current_ips, at)
+        self._flush_has_ip()
+
+    def _flush_has_ip(self) -> None:
+        with self._driver.session() as session:
+            for asset_uid, edges in self._memory.edges.items():
+                for edge in edges:
+                    if edge.kind == "HAS_IP":
+                        self._write_edge(session, asset_uid, edge)
+
+    def put_checkpoint(self, checkpoint: IngestCheckpoint) -> None:
+        self.write_checkpoint(checkpoint)
+
+    def get_checkpoint(self, source: str, stream: str) -> IngestCheckpoint | None:
+        return self._memory.get_checkpoint(source, stream)
+
     def load_from_neo4j(self) -> None:
-        """Optional hydration for processes that restart against an existing DB."""
         mem = InMemoryStore()
         with self._driver.session() as session:
-            for record in session.run(
-                "MATCH (a:Asset) RETURN a.uid AS uid, a.display_name AS display_name, a.created_at AS created_at"
-            ):
-                created = record["created_at"]
-                if isinstance(created, str):
-                    created_at = datetime.fromisoformat(created)
-                else:
-                    created_at = utcnow()
-                mem.assets[record["uid"]] = Asset(
-                    uid=record["uid"],
-                    display_name=record["display_name"],
-                    created_at=created_at,
-                )
-            for record in session.run(
-                """
-                MATCH (s:AssetSource)-[:DESCRIBES]->(a:Asset)
-                RETURN s.key AS key, s.source AS source, s.source_id AS source_id,
-                       a.uid AS asset_uid, s.last_seen AS last_seen, s.stale AS stale
-                """
-            ):
-                mem.asset_sources[record["key"]] = AssetSource(
-                    key=record["key"],
-                    source=record["source"],
-                    source_id=record["source_id"],
-                    asset_uid=record["asset_uid"],
-                    last_seen=datetime.fromisoformat(record["last_seen"]),
-                    stale=bool(record["stale"]),
-                )
-            for record in session.run(
-                """
-                MATCH (x:Assertion)-[:ABOUT]->(a:Asset)
-                RETURN x.uid AS uid, x.field AS field, x.value AS value, x.source AS source,
-                       a.uid AS asset_uid, x.asset_source_key AS asset_source_key,
-                       x.observed_at AS observed_at, x.stale AS stale
-                """
-            ):
-                assertion = Assertion(
-                    uid=record["uid"],
-                    field=record["field"],
-                    value=record["value"],
-                    source=record["source"],
-                    asset_uid=record["asset_uid"],
-                    asset_source_key=record["asset_source_key"],
-                    observed_at=datetime.fromisoformat(record["observed_at"]),
-                    stale=bool(record["stale"]),
-                )
-                mem.assertions[assertion.uid] = assertion
-                mem._index_assertion(assertion)
-            for record in session.run(
+            labels, rels = self._catalog(session)
+            if "Asset" in labels:
+                for record in session.run("MATCH (a:Asset) RETURN properties(a) AS props"):
+                    props = dict(record["props"] or {})
+                    mem.assets[props["uid"]] = Asset(
+                        uid=props["uid"],
+                        display_name=props.get("display_name"),
+                        created_at=_parse_dt(props.get("created_at")),
+                        merged_into=props.get("merged_into"),
+                    )
+            if "DESCRIBES" in rels:
+                for record in session.run(
+                    """
+                    MATCH (s:AssetSource)-[:DESCRIBES]->(a:Asset)
+                    RETURN properties(s) AS src, a.uid AS asset_uid
+                    """
+                ):
+                    src = dict(record["src"] or {})
+                    mem.asset_sources[src["key"]] = AssetSource(
+                        key=src["key"],
+                        source=src["source"],
+                        source_id=src["source_id"],
+                        asset_uid=record["asset_uid"],
+                        last_seen=_parse_dt(src.get("last_seen")),
+                        stale=bool(src.get("stale")),
+                    )
+            if "ABOUT" in rels:
+                for record in session.run(
+                    """
+                    MATCH (x:Assertion)-[:ABOUT]->(a:Asset)
+                    RETURN properties(x) AS props, a.uid AS asset_uid
+                    """
+                ):
+                    props = dict(record["props"] or {})
+                    assertion = Assertion(
+                        uid=props["uid"],
+                        field=props["field"],
+                        value=props["value"],
+                        source=props["source"],
+                        asset_uid=record["asset_uid"],
+                        asset_source_key=props.get("asset_source_key") or "",
+                        observed_at=_parse_dt(props.get("observed_at")),
+                        stale=bool(props.get("stale")),
+                    )
+                    mem.assertions[assertion.uid] = assertion
+            self._load_edges(session, mem, rels)
+            mem._collapse_open_has_ip()
+            if "COMM_WITH" in rels:
+                for record in session.run(
+                    """
+                    MATCH (src:Asset)-[r:COMM_WITH]->(dst)
+                    RETURN src.uid AS src_uid, properties(dst) AS dst, properties(r) AS rel
+                    """
+                ):
+                    dst = dict(record["dst"] or {})
+                    rel = dict(record["rel"] or {})
+                    dst_kind = "asset" if dst.get("uid") else "ip"
+                    dst_key = dst.get("uid") or dst.get("value")
+                    comm = CommWith(
+                        src_uid=record["src_uid"],
+                        dst_key=dst_key,
+                        dst_kind=dst_kind,
+                        proto=rel.get("proto") or "tcp",
+                        service=rel.get("service") or "",
+                        dst_port=int(rel.get("dst_port") or 0),
+                        source=rel.get("source"),
+                        conn_count=int(rel.get("conn_count") or 0),
+                        bytes_orig=int(rel.get("bytes_orig") or 0),
+                        bytes_resp=int(rel.get("bytes_resp") or 0),
+                        first_seen=_parse_dt(rel.get("first_seen")),
+                        last_seen=_parse_dt(rel.get("last_seen")),
+                        evidence=list(rel.get("evidence") or []),
+                    )
+                    mem.comm_with[comm.key] = comm
+            if "QUERIED" in rels:
+                for record in session.run(
+                    """
+                    MATCH (a:Asset)-[r:QUERIED]->(d:DnsName)
+                    RETURN a.uid AS asset_uid, d.value AS name, properties(r) AS rel
+                    """
+                ):
+                    rel = dict(record["rel"] or {})
+                    row = QueriedName(
+                        asset_uid=record["asset_uid"],
+                        name=record["name"],
+                        source=rel.get("source"),
+                        count=int(rel.get("count") or 0),
+                        first_seen=_parse_dt(rel.get("first_seen")),
+                        last_seen=_parse_dt(rel.get("last_seen")),
+                    )
+                    mem.queried[row.key] = row
+            if "HAS_SIGNAL" in rels:
+                for record in session.run(
+                    """
+                    MATCH (a:Asset)-[:HAS_SIGNAL]->(s:RiskSignal)
+                    RETURN properties(s) AS props, a.uid AS asset_uid
+                    """
+                ):
+                    props = dict(record["props"] or {})
+                    mem.signals[props["uid"]] = RiskSignal(
+                        uid=props["uid"],
+                        source=props.get("source"),
+                        status=props.get("status") or "open",
+                        opened_at=_parse_dt(props.get("opened_at")),
+                        last_seen=_parse_dt(props.get("last_seen")),
+                        title=props.get("title"),
+                        severity=props.get("severity"),
+                        high_severity=bool(props.get("high_severity")),
+                        resolved_at=_parse_dt(props["resolved_at"]) if props.get("resolved_at") else None,
+                        expired_at=_parse_dt(props["expired_at"]) if props.get("expired_at") else None,
+                        asset_uid=record["asset_uid"],
+                    )
+            if "HAS_OCCURRENCE" in rels:
+                for record in session.run(
+                    """
+                    MATCH (s:RiskSignal)-[:HAS_OCCURRENCE]->(o:SignalOccurrence)
+                    RETURN properties(o) AS props, s.uid AS signal_uid
+                    """
+                ):
+                    props = dict(record["props"] or {})
+                    mem.occurrences[props["uid"]] = SignalOccurrence(
+                        uid=props["uid"],
+                        signal_uid=record["signal_uid"],
+                        source=props.get("source"),
+                        status=props.get("status") or "open",
+                        observed_at=_parse_dt(props.get("observed_at")),
+                        title=props.get("title"),
+                    )
+            if "AppliedRecord" in labels:
+                for record in session.run("MATCH (r:AppliedRecord) RETURN properties(r) AS props"):
+                    props = dict(record["props"] or {})
+                    mem.applied[props["id"]] = AppliedRecord(
+                        id=props["id"],
+                        source=props.get("source"),
+                        event_time=_parse_dt(props.get("event_time")),
+                    )
+            if "IngestCheckpoint" in labels:
+                for record in session.run("MATCH (c:IngestCheckpoint) RETURN properties(c) AS props"):
+                    props = dict(record["props"] or {})
+                    ckpt = IngestCheckpoint(
+                        source=props.get("source"),
+                        stream=props.get("stream"),
+                        path=props.get("path"),
+                        inode=props.get("inode"),
+                        offset=props.get("offset"),
+                        last_event_ts=_parse_dt(props["last_event_ts"]) if props.get("last_event_ts") else None,
+                        cursor=props.get("cursor"),
+                        last_id=props.get("last_id"),
+                    )
+                    mem.checkpoints[ckpt.key] = ckpt
+            if "HAS_RISK" in rels:
+                for record in session.run(
+                    """
+                    MATCH (a:Asset)-[:HAS_RISK]->(r:RiskScore)
+                    RETURN a.uid AS asset_uid, properties(r) AS props
+                    """
+                ):
+                    props = dict(record["props"] or {})
+                    mem.risks[record["asset_uid"]] = RiskScore(
+                        score=int(props.get("score") or 0),
+                        reasons=list(props.get("reasons") or []),
+                        computed_at=_parse_dt(props.get("computed_at")),
+                    )
+            if "HAS_SENTINEL" in rels:
+                for record in session.run(
+                    """
+                    MATCH (a:Asset)-[:HAS_SENTINEL]->(s:SentinelScore)
+                    RETURN a.uid AS asset_uid, properties(s) AS props
+                    """
+                ):
+                    props = dict(record["props"] or {})
+                    mem.sentinels[record["asset_uid"]] = SentinelScore(
+                        score=int(props.get("score") or 0),
+                        reasons=list(props.get("reasons") or []),
+                        computed_at=_parse_dt(props.get("computed_at")),
+                    )
+            if "CONFLICTS_WITH" in rels:
+                for record in session.run(
+                    """
+                    MATCH (l:Assertion)-[c:CONFLICTS_WITH]->(r:Assertion)
+                    MATCH (l)-[:ABOUT]->(a:Asset)
+                    RETURN a.uid AS asset_uid, l.uid AS left_uid, r.uid AS right_uid, properties(c) AS props
+                    """
+                ):
+                    props = dict(record["props"] or {})
+                    mem.conflicts[record["asset_uid"]].append(
+                        ConflictPair(
+                            left_uid=record["left_uid"],
+                            right_uid=record["right_uid"],
+                            field=props.get("field"),
+                        )
+                    )
+        mem._rebuild_indexes()
+        self._memory = mem
+
+    def _load_edges(self, session: Any, mem: InMemoryStore, rels: set[str]) -> None:
+        queries = [
+            (
+                "HAS_IP",
                 """
                 MATCH (a:Asset)-[r:HAS_IP]->(i:IpAddress)
-                RETURN a.uid AS asset_uid, i.value AS value, r.source AS source,
-                       r.observed_at AS observed_at, r.stale AS stale
+                RETURN a.uid AS asset_uid, i.value AS target, properties(r) AS rel
+                """,
+            ),
+            (
+                "IN_SEGMENT",
                 """
-            ):
+                MATCH (a:Asset)-[r:IN_SEGMENT]->(n:NetworkSegment)
+                RETURN a.uid AS asset_uid, n.name AS target, properties(r) AS rel
+                """,
+            ),
+            (
+                "ASSIGNED_TO",
+                """
+                MATCH (a:Asset)-[r:ASSIGNED_TO]->(p:Person)
+                RETURN a.uid AS asset_uid, p.key AS target, properties(r) AS rel, properties(p) AS node
+                """,
+            ),
+            (
+                "RUNS_APP",
+                """
+                MATCH (a:Asset)-[r:RUNS_APP]->(app:Application)
+                RETURN a.uid AS asset_uid, app.key AS target, properties(r) AS rel, properties(app) AS node
+                """,
+            ),
+            (
+                "EXPOSES",
+                """
+                MATCH (a:Asset)-[r:EXPOSES]->(s:Service)
+                RETURN a.uid AS asset_uid, s.key AS target, properties(r) AS rel, properties(s) AS node
+                """,
+            ),
+        ]
+        for kind, cypher in queries:
+            if kind not in rels:
+                continue
+            for record in session.run(cypher):
+                rel = dict(record["rel"] or {})
+                node = dict(record["node"] or {}) if "node" in record.keys() else {}
+                meta: dict[str, Any] = {}
+                observed = rel.get("observed_at") or rel.get("last_seen")
+                if kind == "HAS_IP":
+                    first = rel.get("first_seen") or observed
+                    last = rel.get("last_seen") or observed
+                    meta = {
+                        "first_seen": _parse_dt(first).isoformat() if first else None,
+                        "last_seen": _parse_dt(last).isoformat() if last else None,
+                        "closed_at": _parse_dt(rel["closed_at"]).isoformat() if rel.get("closed_at") else None,
+                        "mac": rel.get("mac"),
+                    }
+                elif kind == "ASSIGNED_TO":
+                    meta = {"name": node.get("name"), "email": node.get("email")}
+                elif kind == "RUNS_APP":
+                    meta = {"name": node.get("name"), "version": node.get("version")}
+                elif kind == "EXPOSES":
+                    meta = {
+                        "port": node.get("port"),
+                        "proto": node.get("proto"),
+                        "product": node.get("product"),
+                        "version": node.get("version"),
+                    }
                 edge = EdgeFact(
-                    kind="HAS_IP",
-                    target_key=record["value"],
-                    source=record["source"],
-                    observed_at=datetime.fromisoformat(record["observed_at"]),
-                    stale=bool(record["stale"]),
+                    kind=kind,
+                    target_key=record["target"],
+                    source=rel.get("source"),
+                    observed_at=_parse_dt(observed),
+                    stale=bool(rel.get("stale")),
+                    meta=meta,
                 )
                 mem.edges[record["asset_uid"]].append(edge)
-                if not edge.stale:
-                    mem._ip_index[edge.target_key].add(record["asset_uid"])
-        self._memory = mem

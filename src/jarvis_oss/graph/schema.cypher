@@ -26,3 +26,21 @@ FOR (s:Service) REQUIRE s.key IS UNIQUE;
 
 CREATE CONSTRAINT risk_asset_uid IF NOT EXISTS
 FOR (r:RiskScore) REQUIRE r.asset_uid IS UNIQUE;
+
+CREATE CONSTRAINT dns_name_value IF NOT EXISTS
+FOR (d:DnsName) REQUIRE d.value IS UNIQUE;
+
+CREATE CONSTRAINT risk_signal_uid IF NOT EXISTS
+FOR (s:RiskSignal) REQUIRE s.uid IS UNIQUE;
+
+CREATE CONSTRAINT signal_occurrence_uid IF NOT EXISTS
+FOR (o:SignalOccurrence) REQUIRE o.uid IS UNIQUE;
+
+CREATE CONSTRAINT sentinel_asset_uid IF NOT EXISTS
+FOR (s:SentinelScore) REQUIRE s.asset_uid IS UNIQUE;
+
+CREATE CONSTRAINT applied_record_id IF NOT EXISTS
+FOR (r:AppliedRecord) REQUIRE r.id IS UNIQUE;
+
+CREATE CONSTRAINT ingest_checkpoint_key IF NOT EXISTS
+FOR (c:IngestCheckpoint) REQUIRE c.key IS UNIQUE;

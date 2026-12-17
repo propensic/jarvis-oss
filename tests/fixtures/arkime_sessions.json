@@ -1,0 +1,15 @@
+{
+  "sessions": [
+    {
+      "id": "ark-1",
+      "srcIp": "192.168.1.10",
+      "dstIp": "8.8.8.8",
+      "srcPort": 54321,
+      "dstPort": 53,
+      "protocol": "udp",
+      "firstPacket": "2026-12-10T12:00:00+00:00",
+      "srcBytes": 80,
+      "dstBytes": 120
+    }
+  ]
+}

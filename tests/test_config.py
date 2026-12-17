@@ -12,9 +12,10 @@ def test_expand_env(monkeypatch) -> None:
 
 
 def test_load_sources_example(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("NMAP_TARGET", "192.168.1.0/24")
     example = Path(__file__).resolve().parents[1] / "config" / "sources.example.yaml"
     configs = load_sources_config(example)
     assert configs["nmap"].enabled is True
-    assert configs["nmap"].options["target"] == "192.168.1.0/24"
+    assert configs["nmap"].options["xml_path"] == "tests/fixtures/nmap_sample.xml"
     assert configs["netbox"].enabled is False
+    assert configs["zeek"].enabled is True
+    assert configs["zeek"].options["log_dir"] == "tests/fixtures/zeek"
