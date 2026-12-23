@@ -44,3 +44,20 @@ FOR (r:AppliedRecord) REQUIRE r.id IS UNIQUE;
 
 CREATE CONSTRAINT ingest_checkpoint_key IF NOT EXISTS
 FOR (c:IngestCheckpoint) REQUIRE c.key IS UNIQUE;
+
+// Fragment 3 identity graph
+
+CREATE CONSTRAINT account_key IF NOT EXISTS
+FOR (a:Account) REQUIRE a.key IS UNIQUE;
+
+CREATE CONSTRAINT directory_key IF NOT EXISTS
+FOR (d:Directory) REQUIRE d.key IS UNIQUE;
+
+CREATE CONSTRAINT identity_group_key IF NOT EXISTS
+FOR (g:IdentityGroup) REQUIRE g.key IS UNIQUE;
+
+CREATE CONSTRAINT identity_app_key IF NOT EXISTS
+FOR (a:IdentityApp) REQUIRE a.key IS UNIQUE;
+
+CREATE CONSTRAINT identity_score_person_key IF NOT EXISTS
+FOR (s:IdentityScore) REQUIRE s.person_key IS UNIQUE;

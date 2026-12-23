@@ -1,0 +1,34 @@
+{
+  "org": "propensic",
+  "observed_at": "2026-12-23T08:10:00Z",
+  "apps": [
+    {
+      "id": "z-app-1",
+      "projectId": "proj-1",
+      "name": "Internal Portal",
+      "url": "https://portal.example.com",
+      "state": "APP_STATE_ACTIVE"
+    }
+  ],
+  "grants": [
+    {
+      "userId": "z-u-1",
+      "projectId": "proj-1"
+    }
+  ],
+  "users": [
+    {
+      "userId": "z-u-1",
+      "username": "rahul.z",
+      "state": "USER_STATE_ACTIVE",
+      "human": {
+        "profile": {"displayName": "Rahul Khanna"},
+        "email": {"email": "rahul@example.com", "isVerified": true}
+      },
+      "idpLinks": [
+        {"idpId": "idp-gh", "idpName": "github", "userId": "12345", "userName": "rkhanna"}
+      ],
+      "mfaFactors": ["totp"]
+    }
+  ]
+}

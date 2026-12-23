@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from jarvis_oss.graph.models import (
+    Account,
     AppliedRecord,
     Assertion,
     Asset,
@@ -17,8 +18,15 @@ from jarvis_oss.graph.models import (
     ChangeSet,
     CommWith,
     ConflictPair,
+    Directory,
     EdgeFact,
+    IdentityApp,
+    IdentityChangeSet,
+    IdentityEdge,
+    IdentityGroup,
+    IdentityScore,
     IngestCheckpoint,
+    Person,
     QueriedName,
     RiskScore,
     RiskSignal,
@@ -112,6 +120,18 @@ class InMemoryStore(GraphStore):
         self.applied: dict[str, AppliedRecord] = {}
         self.checkpoints: dict[str, IngestCheckpoint] = {}
         self.unattributed: list[Unattributed] = []
+        # Fragment 3: Identity Graph
+        self.directories: dict[str, Directory] = {}
+        self.people: dict[str, Person] = {}
+        self.accounts: dict[str, Account] = {}
+        self.identity_groups: dict[str, IdentityGroup] = {}
+        self.identity_apps: dict[str, IdentityApp] = {}
+        self.identity_assertions: dict[str, Assertion] = {}
+        self.identity_assertion_kinds: dict[str, str] = {}
+        self.identity_edges: dict[tuple[str, str, str, str], IdentityEdge] = {}
+        self.identity_conflicts: dict[str, list[ConflictPair]] = defaultdict(list)
+        self.identity_scores: dict[str, IdentityScore] = {}
+        self.identity_possible_duplicates: set[tuple[str, str]] = set()
         self._serial_index: dict[str, str] = {}
         self._mac_index: dict[str, str] = {}
         self._tag_index: dict[str, str] = {}
@@ -148,6 +168,8 @@ class InMemoryStore(GraphStore):
                 self._upsert_has_ip(asset_uid, edge)
             else:
                 self._upsert_edge(asset_uid, edge)
+                if edge.kind == "ASSIGNED_TO":
+                    self._hydrate_person_from_assigned_edge(edge)
 
         for conflict in changeset.conflicts:
             asset_uid = self._asset_uid_for_assertion(conflict.left_uid) or self._asset_uid_for_assertion(
@@ -460,6 +482,17 @@ class InMemoryStore(GraphStore):
             "applied": copy.deepcopy(self.applied),
             "checkpoints": copy.deepcopy(self.checkpoints),
             "unattributed": copy.deepcopy(self.unattributed),
+            "directories": copy.deepcopy(self.directories),
+            "people": copy.deepcopy(self.people),
+            "accounts": copy.deepcopy(self.accounts),
+            "identity_groups": copy.deepcopy(self.identity_groups),
+            "identity_apps": copy.deepcopy(self.identity_apps),
+            "identity_assertions": copy.deepcopy(self.identity_assertions),
+            "identity_assertion_kinds": copy.deepcopy(self.identity_assertion_kinds),
+            "identity_edges": copy.deepcopy(self.identity_edges),
+            "identity_conflicts": copy.deepcopy(self.identity_conflicts),
+            "identity_scores": copy.deepcopy(self.identity_scores),
+            "identity_possible_duplicates": copy.deepcopy(self.identity_possible_duplicates),
         }
 
     def _restore(self, snap: dict[str, Any]) -> None:
@@ -478,6 +511,17 @@ class InMemoryStore(GraphStore):
         self.applied = snap["applied"]
         self.checkpoints = snap["checkpoints"]
         self.unattributed = snap["unattributed"]
+        self.directories = snap["directories"]
+        self.people = snap["people"]
+        self.accounts = snap["accounts"]
+        self.identity_groups = snap["identity_groups"]
+        self.identity_apps = snap["identity_apps"]
+        self.identity_assertions = snap["identity_assertions"]
+        self.identity_assertion_kinds = snap["identity_assertion_kinds"]
+        self.identity_edges = snap["identity_edges"]
+        self.identity_conflicts = snap["identity_conflicts"]
+        self.identity_scores = snap["identity_scores"]
+        self.identity_possible_duplicates = snap["identity_possible_duplicates"]
         self._rebuild_indexes()
 
     def close_ip_conflicts(
@@ -616,6 +660,221 @@ class InMemoryStore(GraphStore):
 
     def get_checkpoint(self, source: str, stream: str) -> IngestCheckpoint | None:
         return self.checkpoints.get(f"{source}:{stream}")
+
+    # Fragment 3: Identity Graph methods
+
+    def _hydrate_person_from_assigned_edge(self, edge: EdgeFact) -> None:
+        from hashlib import sha1
+
+        key = edge.target_key
+        person = self.people.get(key)
+        name = edge.meta.get("name")
+        email = edge.meta.get("email")
+        if person is None:
+            person = Person(key=key, display_name=name)
+            self.people[key] = person
+        elif name and not person.display_name:
+            person.display_name = name
+
+        if email:
+            email_norm = normalize_key(email)
+            if email_norm:
+                uid = f"idassert-{sha1(f'person:{key}:{edge.source}:email:{email_norm}'.encode()).hexdigest()[:16]}"
+                self.identity_assertions[uid] = Assertion(
+                    uid=uid,
+                    field="email",
+                    value=email,
+                    source=edge.source,
+                    asset_uid=key,
+                    asset_source_key=f"{edge.source}:assigned",
+                    observed_at=edge.observed_at,
+                    stale=edge.stale,
+                )
+                self.identity_assertion_kinds[uid] = "person"
+        if name:
+            name_norm = normalize_key(name)
+            if name_norm:
+                uid = f"idassert-{sha1(f'person:{key}:{edge.source}:name:{name_norm}'.encode()).hexdigest()[:16]}"
+                self.identity_assertions[uid] = Assertion(
+                    uid=uid,
+                    field="name",
+                    value=name,
+                    source=edge.source,
+                    asset_uid=key,
+                    asset_source_key=f"{edge.source}:assigned",
+                    observed_at=edge.observed_at,
+                    stale=edge.stale,
+                )
+                self.identity_assertion_kinds[uid] = "person"
+
+    def hydrate_people_from_edges(self) -> None:
+        for edges in self.edges.values():
+            for edge in edges:
+                if edge.kind == "ASSIGNED_TO":
+                    self._hydrate_person_from_assigned_edge(edge)
+
+    def resolve_person_key(self, key: str) -> str:
+        seen: set[str] = set()
+        current = key
+        while current and current not in seen:
+            seen.add(current)
+            person = self.people.get(current)
+            if person is None or not person.merged_into:
+                return current
+            current = person.merged_into
+        return current
+
+    def get_person(self, key: str) -> Person | None:
+        resolved = self.resolve_person_key(key)
+        return self.people.get(resolved) or self.people.get(key)
+
+    def list_people(self) -> list[Person]:
+        self.hydrate_people_from_edges()
+        return [p for p in self.people.values() if not p.merged_into]
+
+    def get_account(self, key: str) -> Account | None:
+        return self.accounts.get(key)
+
+    def identity_assertions_for(self, target_key: str, *, include_stale: bool = False) -> list[Assertion]:
+        resolved = self.resolve_person_key(target_key) if target_key in self.people else target_key
+        return [
+            a
+            for a in self.identity_assertions.values()
+            if a.asset_uid == resolved and (include_stale or not a.stale)
+        ]
+
+    def identity_conflicts_for(self, target_key: str) -> list[ConflictPair]:
+        resolved = self.resolve_person_key(target_key) if target_key in self.people else target_key
+        return list(self.identity_conflicts.get(resolved, []))
+
+    def identity_edges_for(
+        self,
+        *,
+        src_key: str | None = None,
+        dst_key: str | None = None,
+        kind: str | None = None,
+        include_stale: bool = False,
+    ) -> list[IdentityEdge]:
+        out: list[IdentityEdge] = []
+        for edge in self.identity_edges.values():
+            if not include_stale and edge.stale:
+                continue
+            if kind and edge.kind != kind:
+                continue
+            if src_key and edge.src_key != src_key:
+                continue
+            if dst_key and edge.dst_key != dst_key:
+                continue
+            out.append(edge)
+        return out
+
+    def accounts_for_person(self, person_key: str, *, include_stale: bool = False) -> list[Account]:
+        resolved = self.resolve_person_key(person_key)
+        edges = self.identity_edges_for(src_key=resolved, kind="HAS_ACCOUNT", include_stale=include_stale)
+        out: list[Account] = []
+        seen: set[str] = set()
+        for edge in edges:
+            if edge.dst_key in seen:
+                continue
+            acct = self.accounts.get(edge.dst_key)
+            if acct and (include_stale or not acct.stale):
+                seen.add(edge.dst_key)
+                out.append(acct)
+        return out
+
+    def person_for_account(self, account_key: str, *, include_stale: bool = False) -> str | None:
+        edges = self.identity_edges_for(dst_key=account_key, kind="HAS_ACCOUNT", include_stale=include_stale)
+        if not edges:
+            return None
+        return self.resolve_person_key(edges[0].src_key)
+
+    def identity_score_for(self, person_key: str) -> IdentityScore | None:
+        return self.identity_scores.get(self.resolve_person_key(person_key))
+
+    def assets_assigned_to(self, person_key: str) -> list[str]:
+        resolved = self.resolve_person_key(person_key)
+        uids: set[str] = set()
+        for asset_uid, edges in self.edges.items():
+            asset = self.assets.get(asset_uid)
+            if asset and asset.merged_into:
+                continue
+            for edge in edges:
+                if edge.kind == "ASSIGNED_TO" and not edge.stale:
+                    if self.resolve_person_key(edge.target_key) == resolved:
+                        uids.add(asset_uid)
+        return sorted(uids)
+
+    def apply_identity(self, changeset: IdentityChangeSet) -> None:
+        for directory in changeset.directories:
+            self.directories[directory.key] = directory
+
+        for person in changeset.people:
+            existing = self.people.get(person.key)
+            if existing is None:
+                self.people[person.key] = person
+            else:
+                if person.display_name:
+                    existing.display_name = person.display_name
+                if person.merged_into:
+                    existing.merged_into = person.merged_into
+
+        for account in changeset.accounts:
+            self.accounts[account.key] = account
+
+        for group in changeset.groups:
+            self.identity_groups[group.key] = group
+
+        for app in changeset.apps:
+            self.identity_apps[app.key] = app
+
+        for target_kind, assertion in changeset.assertions:
+            self.identity_assertions[assertion.uid] = assertion
+            self.identity_assertion_kinds[assertion.uid] = target_kind
+
+        for edge in changeset.edges:
+            self.identity_edges[edge.key] = edge
+
+        for target_key, conflict in changeset.conflicts:
+            pairs = self.identity_conflicts[target_key]
+            key = tuple(sorted((conflict.left_uid, conflict.right_uid)))
+            if not any(tuple(sorted((p.left_uid, p.right_uid))) == key for p in pairs):
+                pairs.append(conflict)
+
+        for left, right in changeset.possible_duplicates:
+            self.identity_possible_duplicates.add(tuple(sorted((left, right))))
+
+        for score in changeset.scores:
+            self.identity_scores[score.person_key] = score
+
+        touched = set(changeset.touched_person_keys) | set(changeset.touched_account_keys)
+        self._rebuild_identity_conflicts_for(touched)
+
+    def _rebuild_identity_conflicts_for(self, target_keys: Iterable[str]) -> None:
+        for target_key in target_keys:
+            live = [a for a in self.identity_assertions_for(target_key) if not a.stale]
+            by_field: dict[str, list[Assertion]] = defaultdict(list)
+            for a in live:
+                by_field[a.field].append(a)
+            pairs: list[ConflictPair] = []
+            for field, items in by_field.items():
+                if field == "mfa":
+                    continue
+                values = {normalize_key(i.value) or i.value for i in items}
+                if len(values) <= 1:
+                    continue
+                for i, left in enumerate(items):
+                    for right in items[i + 1 :]:
+                        if (normalize_key(left.value) or left.value) != (
+                            normalize_key(right.value) or right.value
+                        ):
+                            pairs.append(
+                                ConflictPair(
+                                    left_uid=left.uid,
+                                    right_uid=right.uid,
+                                    field=field,
+                                )
+                            )
+            self.identity_conflicts[target_key] = pairs
 
 
 class Neo4jStore(GraphStore):
@@ -1306,6 +1565,221 @@ class Neo4jStore(GraphStore):
     def occurrences_for(self, signal_uid: str) -> list[SignalOccurrence]:
         return self._memory.occurrences_for(signal_uid)
 
+    # Fragment 3: Identity Graph delegation + Neo4j persistence
+
+    def resolve_person_key(self, key: str) -> str:
+        return self._memory.resolve_person_key(key)
+
+    def get_person(self, key: str) -> Person | None:
+        return self._memory.get_person(key)
+
+    def list_people(self) -> list[Person]:
+        return self._memory.list_people()
+
+    def get_account(self, key: str) -> Account | None:
+        return self._memory.get_account(key)
+
+    def identity_assertions_for(self, target_key: str, *, include_stale: bool = False) -> list[Assertion]:
+        return self._memory.identity_assertions_for(target_key, include_stale=include_stale)
+
+    def identity_conflicts_for(self, target_key: str) -> list[ConflictPair]:
+        return self._memory.identity_conflicts_for(target_key)
+
+    def identity_edges_for(
+        self,
+        *,
+        src_key: str | None = None,
+        dst_key: str | None = None,
+        kind: str | None = None,
+        include_stale: bool = False,
+    ) -> list[IdentityEdge]:
+        return self._memory.identity_edges_for(
+            src_key=src_key, dst_key=dst_key, kind=kind, include_stale=include_stale
+        )
+
+    def accounts_for_person(self, person_key: str, *, include_stale: bool = False) -> list[Account]:
+        return self._memory.accounts_for_person(person_key, include_stale=include_stale)
+
+    def person_for_account(self, account_key: str, *, include_stale: bool = False) -> str | None:
+        return self._memory.person_for_account(account_key, include_stale=include_stale)
+
+    def identity_score_for(self, person_key: str) -> IdentityScore | None:
+        return self._memory.identity_score_for(person_key)
+
+    def assets_assigned_to(self, person_key: str) -> list[str]:
+        return self._memory.assets_assigned_to(person_key)
+
+    def hydrate_people_from_edges(self) -> None:
+        self._memory.hydrate_people_from_edges()
+
+    def apply_identity(self, changeset: IdentityChangeSet) -> None:
+        self._memory.apply_identity(changeset)
+        with self._driver.session() as session:
+            for directory in changeset.directories:
+                session.run(
+                    """
+                    MERGE (d:Directory {key: $key})
+                    SET d.source = $source, d.name = coalesce($name, d.name)
+                    """,
+                    key=directory.key,
+                    source=directory.source,
+                    name=directory.name,
+                )
+            for person in changeset.people:
+                session.run(
+                    """
+                    MERGE (p:Person {key: $key})
+                    SET p.display_name = coalesce($display_name, p.display_name),
+                        p.merged_into = coalesce($merged_into, p.merged_into),
+                        p.created_at = coalesce(p.created_at, $created_at)
+                    """,
+                    key=person.key,
+                    display_name=person.display_name,
+                    merged_into=person.merged_into,
+                    created_at=person.created_at.isoformat(),
+                )
+            for account in changeset.accounts:
+                session.run(
+                    """
+                    MERGE (a:Account {key: $key})
+                    SET a.source = $source,
+                        a.directory_key = $directory_key,
+                        a.account_id = $account_id,
+                        a.is_federated = $is_federated,
+                        a.provider = $provider,
+                        a.last_seen = $last_seen,
+                        a.stale = $stale
+                    """,
+                    key=account.key,
+                    source=account.source,
+                    directory_key=account.directory_key,
+                    account_id=account.account_id,
+                    is_federated=account.is_federated,
+                    provider=account.provider,
+                    last_seen=account.last_seen.isoformat(),
+                    stale=account.stale,
+                )
+            for group in changeset.groups:
+                session.run(
+                    """
+                    MERGE (g:IdentityGroup {key: $key})
+                    SET g.source = $source,
+                        g.directory_key = $directory_key,
+                        g.name = $name
+                    """,
+                    key=group.key,
+                    source=group.source,
+                    directory_key=group.directory_key,
+                    name=group.name,
+                )
+            for app in changeset.apps:
+                session.run(
+                    """
+                    MERGE (app:IdentityApp {key: $key})
+                    SET app.source = $source,
+                        app.directory_key = $directory_key,
+                        app.name = $name,
+                        app.url = $url,
+                        app.access_model = $access_model,
+                        app.enabled = $enabled
+                    """,
+                    key=app.key,
+                    source=app.source,
+                    directory_key=app.directory_key,
+                    name=app.name,
+                    url=app.url,
+                    access_model=app.access_model,
+                    enabled=app.enabled,
+                )
+            for target_kind, assertion in changeset.assertions:
+                label = "Person" if target_kind == "person" else "Account"
+                session.run(
+                    f"""
+                    MATCH (t:{label} {{key: $target_key}})
+                    MERGE (x:Assertion {{uid: $uid}})
+                    SET x.field = $field,
+                        x.value = $value,
+                        x.source = $source,
+                        x.asset_source_key = $asset_source_key,
+                        x.observed_at = $observed_at,
+                        x.stale = $stale,
+                        x.target_kind = $target_kind
+                    MERGE (x)-[:ABOUT]->(t)
+                    """,
+                    target_key=assertion.asset_uid,
+                    uid=assertion.uid,
+                    field=assertion.field,
+                    value=assertion.value,
+                    source=assertion.source,
+                    asset_source_key=assertion.asset_source_key,
+                    observed_at=assertion.observed_at.isoformat(),
+                    stale=assertion.stale,
+                    target_kind=target_kind,
+                )
+            for edge in changeset.edges:
+                self._write_identity_edge(session, edge)
+            for _target_key, conflict in changeset.conflicts:
+                session.run(
+                    """
+                    MATCH (l:Assertion {uid: $left}), (r:Assertion {uid: $right})
+                    MERGE (l)-[c:CONFLICTS_WITH {field: $field}]->(r)
+                    """,
+                    left=conflict.left_uid,
+                    right=conflict.right_uid,
+                    field=conflict.field,
+                )
+            for left, right in changeset.possible_duplicates:
+                session.run(
+                    """
+                    MATCH (a:Person {key: $left}), (b:Person {key: $right})
+                    MERGE (a)-[:POSSIBLE_DUPLICATE]-(b)
+                    """,
+                    left=left,
+                    right=right,
+                )
+            for score in changeset.scores:
+                session.run(
+                    """
+                    MATCH (p:Person {key: $person_key})
+                    MERGE (s:IdentityScore {person_key: $person_key})
+                    SET s.score = $score,
+                        s.reasons = $reasons,
+                        s.computed_at = $computed_at
+                    MERGE (p)-[:HAS_IDENTITY_SCORE]->(s)
+                    """,
+                    person_key=score.person_key,
+                    score=score.score,
+                    reasons=score.reasons,
+                    computed_at=score.computed_at.isoformat(),
+                )
+
+    def _write_identity_edge(self, session: Any, edge: IdentityEdge) -> None:
+        mapping = {
+            "IN_DIRECTORY": ("Account", "key", "Directory", "key"),
+            "HAS_ACCOUNT": ("Person", "key", "Account", "key"),
+            "FEDERATED_AS": ("Account", "key", "Account", "key"),
+            "MEMBER_OF": ("Account", "key", "IdentityGroup", "key"),
+            "CAN_ACCESS": ("Account", "key", "IdentityApp", "key"),
+            "HOSTED_BY": ("IdentityApp", "key", "Asset", "uid"),
+        }
+        spec = mapping.get(edge.kind)
+        if spec is None:
+            return
+        src_label, src_prop, dst_label, dst_prop = spec
+        session.run(
+            f"""
+            MATCH (s:{src_label} {{{src_prop}: $src_key}})
+            MATCH (d:{dst_label} {{{dst_prop}: $dst_key}})
+            MERGE (s)-[r:{edge.kind} {{source: $source}}]->(d)
+            SET r.observed_at = $observed_at, r.stale = $stale
+            """,
+            src_key=edge.src_key,
+            dst_key=edge.dst_key,
+            source=edge.source,
+            observed_at=edge.observed_at.isoformat(),
+            stale=edge.stale,
+        )
+
     def close_ip_conflicts(self, ip: str, holder_uid: str, at: datetime, mac: str | None = None) -> None:
         self._memory.close_ip_conflicts(ip, holder_uid, at, mac)
         self._flush_has_ip()
@@ -1522,8 +1996,146 @@ class Neo4jStore(GraphStore):
                             field=props.get("field"),
                         )
                     )
+            self._load_identity(session, mem, labels, rels)
+        mem.hydrate_people_from_edges()
         mem._rebuild_indexes()
         self._memory = mem
+
+    def _load_identity(self, session: Any, mem: InMemoryStore, labels: set[str], rels: set[str]) -> None:
+        if "Directory" in labels:
+            for record in session.run("MATCH (d:Directory) RETURN properties(d) AS props"):
+                props = dict(record["props"] or {})
+                mem.directories[props["key"]] = Directory(
+                    key=props["key"],
+                    source=props.get("source") or "",
+                    name=props.get("name"),
+                )
+        if "Person" in labels:
+            for record in session.run("MATCH (p:Person) RETURN properties(p) AS props"):
+                props = dict(record["props"] or {})
+                mem.people[props["key"]] = Person(
+                    key=props["key"],
+                    display_name=props.get("display_name") or props.get("name"),
+                    merged_into=props.get("merged_into"),
+                    created_at=_parse_dt(props.get("created_at")),
+                )
+        if "Account" in labels:
+            for record in session.run("MATCH (a:Account) RETURN properties(a) AS props"):
+                props = dict(record["props"] or {})
+                mem.accounts[props["key"]] = Account(
+                    key=props["key"],
+                    source=props.get("source") or "",
+                    directory_key=props.get("directory_key"),
+                    account_id=props.get("account_id") or "",
+                    is_federated=bool(props.get("is_federated")),
+                    provider=props.get("provider"),
+                    last_seen=_parse_dt(props.get("last_seen")),
+                    stale=bool(props.get("stale")),
+                )
+        if "IdentityGroup" in labels:
+            for record in session.run("MATCH (g:IdentityGroup) RETURN properties(g) AS props"):
+                props = dict(record["props"] or {})
+                mem.identity_groups[props["key"]] = IdentityGroup(
+                    key=props["key"],
+                    source=props.get("source") or "",
+                    directory_key=props.get("directory_key") or "",
+                    name=props.get("name") or "",
+                )
+        if "IdentityApp" in labels:
+            for record in session.run("MATCH (a:IdentityApp) RETURN properties(a) AS props"):
+                props = dict(record["props"] or {})
+                mem.identity_apps[props["key"]] = IdentityApp(
+                    key=props["key"],
+                    source=props.get("source") or "",
+                    directory_key=props.get("directory_key") or "",
+                    name=props.get("name") or "",
+                    url=props.get("url"),
+                    access_model=props.get("access_model") or "restricted",
+                    enabled=bool(props.get("enabled", True)),
+                )
+        if "Assertion" in labels and "ABOUT" in rels:
+            for label, kind in (("Person", "person"), ("Account", "account")):
+                if label not in labels:
+                    continue
+                for record in session.run(
+                    f"""
+                    MATCH (x:Assertion)-[:ABOUT]->(t:{label})
+                    RETURN properties(x) AS props, t.key AS target_key
+                    """
+                ):
+                    props = dict(record["props"] or {})
+                    uid = props["uid"]
+                    mem.identity_assertions[uid] = Assertion(
+                        uid=uid,
+                        field=props["field"],
+                        value=props["value"],
+                        source=props["source"],
+                        asset_uid=record["target_key"],
+                        asset_source_key=props.get("asset_source_key") or "",
+                        observed_at=_parse_dt(props.get("observed_at")),
+                        stale=bool(props.get("stale")),
+                    )
+                    mem.identity_assertion_kinds[uid] = kind
+        edge_specs = [
+            ("IN_DIRECTORY", "Account", "key", "Directory", "key"),
+            ("HAS_ACCOUNT", "Person", "key", "Account", "key"),
+            ("FEDERATED_AS", "Account", "key", "Account", "key"),
+            ("MEMBER_OF", "Account", "key", "IdentityGroup", "key"),
+            ("CAN_ACCESS", "Account", "key", "IdentityApp", "key"),
+            ("HOSTED_BY", "IdentityApp", "key", "Asset", "uid"),
+        ]
+        for kind, src_label, src_prop, dst_label, dst_prop in edge_specs:
+            if kind not in rels:
+                continue
+            for record in session.run(
+                f"""
+                MATCH (s:{src_label})-[r:{kind}]->(d:{dst_label})
+                RETURN s.{src_prop} AS src_key, d.{dst_prop} AS dst_key, properties(r) AS rel
+                """
+            ):
+                rel = dict(record["rel"] or {})
+                edge = IdentityEdge(
+                    kind=kind,
+                    src_key=record["src_key"],
+                    dst_key=record["dst_key"],
+                    source=rel.get("source") or "",
+                    observed_at=_parse_dt(rel.get("observed_at")),
+                    stale=bool(rel.get("stale")),
+                )
+                mem.identity_edges[edge.key] = edge
+        if "CONFLICTS_WITH" in rels:
+            for label in ("Person", "Account"):
+                if label not in labels:
+                    continue
+                for record in session.run(
+                    f"""
+                    MATCH (l:Assertion)-[c:CONFLICTS_WITH]->(r:Assertion)
+                    MATCH (l)-[:ABOUT]->(t:{label})
+                    RETURN t.key AS target_key, l.uid AS left_uid, r.uid AS right_uid, properties(c) AS props
+                    """
+                ):
+                    props = dict(record["props"] or {})
+                    mem.identity_conflicts[record["target_key"]].append(
+                        ConflictPair(
+                            left_uid=record["left_uid"],
+                            right_uid=record["right_uid"],
+                            field=props.get("field"),
+                        )
+                    )
+        if "HAS_IDENTITY_SCORE" in rels:
+            for record in session.run(
+                """
+                MATCH (p:Person)-[:HAS_IDENTITY_SCORE]->(s:IdentityScore)
+                RETURN p.key AS person_key, properties(s) AS props
+                """
+            ):
+                props = dict(record["props"] or {})
+                mem.identity_scores[record["person_key"]] = IdentityScore(
+                    person_key=record["person_key"],
+                    score=int(props.get("score") or 0),
+                    reasons=list(props.get("reasons") or []),
+                    computed_at=_parse_dt(props.get("computed_at")),
+                )
 
     def _load_edges(self, session: Any, mem: InMemoryStore, rels: set[str]) -> None:
         queries = [

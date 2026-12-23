@@ -5,8 +5,11 @@ from __future__ import annotations
 from typing import Type
 
 from jarvis_oss.sources.arkime import ArkimeSource
-from jarvis_oss.sources.base import DiscoverySource, SourceConfig, VisibilitySource
+from jarvis_oss.sources.authelia import AutheliaSource
+from jarvis_oss.sources.authentik import AuthentikSource
+from jarvis_oss.sources.base import DiscoverySource, IdentitySource, SourceConfig, VisibilitySource
 from jarvis_oss.sources.glpi import GlpiSource
+from jarvis_oss.sources.keycloak import KeycloakSource
 from jarvis_oss.sources.netbox import NetboxSource
 from jarvis_oss.sources.nmap import NmapSource
 from jarvis_oss.sources.openaudit import OpenAuditSource
@@ -16,6 +19,7 @@ from jarvis_oss.sources.wazuh import WazuhSource
 from jarvis_oss.sources.zabbix import ZabbixSource
 from jarvis_oss.sources.zabbix_problems import ZabbixProblemsSource
 from jarvis_oss.sources.zeek import ZeekSource
+from jarvis_oss.sources.zitadel import ZitadelSource
 
 source_registry: dict[str, Type[DiscoverySource]] = {
     "nmap": NmapSource,
@@ -32,6 +36,13 @@ visibility_registry: dict[str, Type[VisibilitySource]] = {
     "arkime": ArkimeSource,
     "wazuh": WazuhSource,
     "zabbix_problems": ZabbixProblemsSource,
+}
+
+identity_registry: dict[str, Type[IdentitySource]] = {
+    "keycloak": KeycloakSource,
+    "authentik": AuthentikSource,
+    "zitadel": ZitadelSource,
+    "authelia": AutheliaSource,
 }
 
 
@@ -51,3 +62,12 @@ def build_visibility_source(name: str, config: SourceConfig | None = None, **opt
     if options:
         cfg.options.update(options)
     return visibility_registry[name](cfg)
+
+
+def build_identity_source(name: str, config: SourceConfig | None = None, **options) -> IdentitySource:
+    if name not in identity_registry:
+        raise KeyError(f"unknown identity source: {name}")
+    cfg = config or SourceConfig(name=name, options=options)
+    if options:
+        cfg.options.update(options)
+    return identity_registry[name](cfg)

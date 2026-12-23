@@ -4,8 +4,9 @@ Graph-centric AI operating layer fragments.
 
 - **Fragment 1: Asset Discovery** answers _what exists?_
 - **Fragment 2: Network Visibility** answers _how do those assets behave on the network?_
+- **Fragment 3: Identity Graph** answers _who can act, through which accounts and apps?_
 
-JARVIS does not replace NetBox, Open-AudIT, Nmap, Zabbix, GLPI, Snipe-IT, Zeek, Suricata, Arkime, or Wazuh. It consumes them. Conflicting observations are preserved — never silently reconciled. Individual sessions stay in the sensors; the graph keeps aggregates and risk signals.
+JARVIS does not replace NetBox, Open-AudIT, Nmap, Zabbix, GLPI, Snipe-IT, Zeek, Suricata, Arkime, Wazuh, Keycloak, Authentik, Zitadel, or Authelia. It consumes them. Conflicting observations are preserved — never silently reconciled. Individual sessions stay in the sensors; secrets, password hashes, and tokens are never stored.
 
 ## Architecture
 
@@ -56,8 +57,11 @@ cp config/sources.example.yaml config/sources.yaml
 # Uses tests/fixtures/nmap_sample.xml by default (no nmap binary required)
 jarvis-oss discover --config config/sources.yaml --source nmap
 jarvis-oss observe --config config/sources.yaml --source zeek
+jarvis-oss identify --config config/sources.yaml --source keycloak
 jarvis-oss list --config config/sources.yaml
 jarvis-oss asset <uid> --config config/sources.yaml
+jarvis-oss people --config config/sources.yaml
+jarvis-oss person <key> --config config/sources.yaml
 jarvis-oss signals --config config/sources.yaml
 
 # Live scan requires nmap on PATH:
@@ -88,8 +92,14 @@ docker compose up -d
 | **Arkime**     | session summaries and session ids as evidence                                   | PCAP downloads, Session nodes                          |
 | **Wazuh**      | agent sightings, alerts as signal occurrences                                   | FIM file lists, package inventories                    |
 | **Zabbix problems** | open/recovery occurrences for a trigger/host signal                        | host inventory (Fragment 1 `discover`)                 |
+| **Keycloak**   | users, groups, federated logins, clients, MFA factor types                      | client secrets, tokens, sessions, events               |
+| **Authentik**  | users, groups, applications, user source connections                            | tokens, impersonate, recovery, sessions                |
+| **Zitadel**    | users, IDP links, projects/applications, user grants                            | PATs, session tokens, machine keys                     |
+| **Authelia**   | users, groups, `access_control` domain grants                                   | password hashes, secrets                               |
 
-Disabled sources are skipped. A lab can run Nmap alone, then Zeek logs. Nmap never scans without an explicit `target` / `--target`. JARVIS never starts Zeek, Suricata, Arkime, or Wazuh.
+Disabled sources are skipped. A lab can run Nmap alone, then Zeek logs. Nmap never scans without an explicit `target` / `--target`. JARVIS never starts Zeek, Suricata, Arkime, Wazuh, or any IdP.
+
+For live **Keycloak** mode, set `url`, an explicit `realm` (never defaults to `master`), and a confidential client with service accounts enabled and the `realm-management` roles `view-users`, `query-groups`, `query-clients`, and `view-identity-providers`. For LAN/self-signed certs, set `ca_file: /path/to/ca.pem` or `verify: false`.
 
 ## Graph model
 

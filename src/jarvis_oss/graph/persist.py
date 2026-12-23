@@ -9,14 +9,21 @@ from pathlib import Path
 from typing import Any
 
 from jarvis_oss.graph.models import (
+    Account,
     AppliedRecord,
     Assertion,
     Asset,
     AssetSource,
     CommWith,
     ConflictPair,
+    Directory,
     EdgeFact,
+    IdentityApp,
+    IdentityEdge,
+    IdentityGroup,
+    IdentityScore,
     IngestCheckpoint,
+    Person,
     QueriedName,
     RiskScore,
     RiskSignal,
@@ -205,6 +212,99 @@ def dump_store(store: InMemoryStore, path: Path) -> None:
             }
             for u in store.unattributed
         ],
+        "directories": [
+            {"key": d.key, "source": d.source, "name": d.name}
+            for d in store.directories.values()
+        ],
+        "people": [
+            {
+                "key": p.key,
+                "display_name": p.display_name,
+                "merged_into": p.merged_into,
+                "created_at": _dt(p.created_at),
+            }
+            for p in store.people.values()
+        ],
+        "accounts": [
+            {
+                "key": a.key,
+                "source": a.source,
+                "directory_key": a.directory_key,
+                "account_id": a.account_id,
+                "is_federated": a.is_federated,
+                "provider": a.provider,
+                "last_seen": _dt(a.last_seen),
+                "stale": a.stale,
+            }
+            for a in store.accounts.values()
+        ],
+        "identity_groups": [
+            {
+                "key": g.key,
+                "source": g.source,
+                "directory_key": g.directory_key,
+                "name": g.name,
+            }
+            for g in store.identity_groups.values()
+        ],
+        "identity_apps": [
+            {
+                "key": a.key,
+                "source": a.source,
+                "directory_key": a.directory_key,
+                "name": a.name,
+                "url": a.url,
+                "access_model": a.access_model,
+                "enabled": a.enabled,
+            }
+            for a in store.identity_apps.values()
+        ],
+        "identity_assertions": [
+            {
+                "uid": a.uid,
+                "field": a.field,
+                "value": a.value,
+                "source": a.source,
+                "target_key": a.asset_uid,
+                "target_kind": store.identity_assertion_kinds.get(a.uid, "person"),
+                "asset_source_key": a.asset_source_key,
+                "observed_at": _dt(a.observed_at),
+                "stale": a.stale,
+            }
+            for a in store.identity_assertions.values()
+        ],
+        "identity_edges": [
+            {
+                "kind": e.kind,
+                "src_key": e.src_key,
+                "dst_key": e.dst_key,
+                "source": e.source,
+                "observed_at": _dt(e.observed_at),
+                "stale": e.stale,
+                "meta": e.meta,
+            }
+            for e in store.identity_edges.values()
+        ],
+        "identity_conflicts": [
+            {
+                "target_key": target_key,
+                "left_uid": c.left_uid,
+                "right_uid": c.right_uid,
+                "field": c.field,
+            }
+            for target_key, pairs in store.identity_conflicts.items()
+            for c in pairs
+        ],
+        "identity_scores": [
+            {
+                "person_key": s.person_key,
+                "score": s.score,
+                "reasons": s.reasons,
+                "computed_at": _dt(s.computed_at),
+            }
+            for s in store.identity_scores.values()
+        ],
+        "identity_possible_duplicates": [list(pair) for pair in store.identity_possible_duplicates],
     }
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -355,5 +455,88 @@ def load_store(path: Path) -> InMemoryStore:
                 source=row["source"],
             )
         )
+    for row in payload.get("directories", []):
+        store.directories[row["key"]] = Directory(
+            key=row["key"],
+            source=row["source"],
+            name=row.get("name"),
+        )
+    for row in payload.get("people", []):
+        store.people[row["key"]] = Person(
+            key=row["key"],
+            display_name=row.get("display_name"),
+            merged_into=row.get("merged_into"),
+            created_at=_parse_dt(row.get("created_at")),
+        )
+    for row in payload.get("accounts", []):
+        store.accounts[row["key"]] = Account(
+            key=row["key"],
+            source=row["source"],
+            directory_key=row.get("directory_key"),
+            account_id=row.get("account_id") or "",
+            is_federated=bool(row.get("is_federated")),
+            provider=row.get("provider"),
+            last_seen=_parse_dt(row.get("last_seen")),
+            stale=bool(row.get("stale")),
+        )
+    for row in payload.get("identity_groups", []):
+        store.identity_groups[row["key"]] = IdentityGroup(
+            key=row["key"],
+            source=row["source"],
+            directory_key=row.get("directory_key") or "",
+            name=row.get("name") or "",
+        )
+    for row in payload.get("identity_apps", []):
+        store.identity_apps[row["key"]] = IdentityApp(
+            key=row["key"],
+            source=row["source"],
+            directory_key=row.get("directory_key") or "",
+            name=row.get("name") or "",
+            url=row.get("url"),
+            access_model=row.get("access_model") or "restricted",
+            enabled=bool(row.get("enabled", True)),
+        )
+    for row in payload.get("identity_assertions", []):
+        uid = row["uid"]
+        store.identity_assertions[uid] = Assertion(
+            uid=uid,
+            field=row["field"],
+            value=row["value"],
+            source=row["source"],
+            asset_uid=row["target_key"],
+            asset_source_key=row.get("asset_source_key") or "",
+            observed_at=_parse_dt(row.get("observed_at")),
+            stale=bool(row.get("stale")),
+        )
+        store.identity_assertion_kinds[uid] = row.get("target_kind") or "person"
+    for row in payload.get("identity_edges", []):
+        edge = IdentityEdge(
+            kind=row["kind"],
+            src_key=row["src_key"],
+            dst_key=row["dst_key"],
+            source=row["source"],
+            observed_at=_parse_dt(row.get("observed_at")),
+            stale=bool(row.get("stale")),
+            meta=row.get("meta") or {},
+        )
+        store.identity_edges[edge.key] = edge
+    for row in payload.get("identity_conflicts", []):
+        store.identity_conflicts[row["target_key"]].append(
+            ConflictPair(
+                left_uid=row["left_uid"],
+                right_uid=row["right_uid"],
+                field=row["field"],
+            )
+        )
+    for row in payload.get("identity_scores", []):
+        store.identity_scores[row["person_key"]] = IdentityScore(
+            person_key=row["person_key"],
+            score=int(row["score"]),
+            reasons=list(row.get("reasons") or []),
+            computed_at=_parse_dt(row.get("computed_at")),
+        )
+    for pair in payload.get("identity_possible_duplicates", []):
+        store.identity_possible_duplicates.add(tuple(sorted(pair)))
+    store.hydrate_people_from_edges()
     store._rebuild_indexes()
     return store

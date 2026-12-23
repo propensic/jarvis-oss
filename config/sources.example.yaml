@@ -91,3 +91,33 @@ sources:
     # url: ${ZABBIX_URL}
     # user: ${ZABBIX_USER}
     # password: ${ZABBIX_PASSWORD}
+
+  keycloak:
+    enabled: true
+    users_path: tests/fixtures/identity/keycloak_dump.json
+    # Live mode requires an explicit realm and a service-account client with
+    # view-users, query-groups, query-clients, and view-identity-providers roles.
+    # url: ${KEYCLOAK_URL}
+    # realm: ${KEYCLOAK_REALM}
+    # client_id: ${KEYCLOAK_CLIENT_ID}
+    # client_secret: ${KEYCLOAK_CLIENT_SECRET}
+    # verify: true
+    # ca_file: /path/to/lan-ca.pem
+
+  authentik:
+    enabled: false
+    dump_path: tests/fixtures/identity/authentik_dump.json
+    # url: ${AUTHENTIK_URL}
+    # token: ${AUTHENTIK_TOKEN}
+
+  zitadel:
+    enabled: false
+    dump_path: tests/fixtures/identity/zitadel_dump.json
+    # url: ${ZITADEL_URL}
+    # token: ${ZITADEL_TOKEN}
+    # org: ${ZITADEL_ORG}
+
+  authelia:
+    enabled: false
+    users_database_path: tests/fixtures/identity/authelia_users.yml
+    configuration_path: tests/fixtures/identity/authelia_config.yml

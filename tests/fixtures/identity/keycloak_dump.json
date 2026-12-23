@@ -1,0 +1,69 @@
+{
+  "realm": "home",
+  "observed_at": "2026-12-23T08:00:00Z",
+  "clients": [
+    {
+      "id": "client-synology",
+      "clientId": "synology-nas",
+      "name": "Synology DSM",
+      "enabled": true,
+      "rootUrl": "https://nas.local",
+      "secret": "SUPER-SECRET-KEYCLOAK-CLIENT-SECRET",
+      "restricted": true
+    },
+    {
+      "id": "client-aws",
+      "clientId": "aws-sso",
+      "name": "AWS Console",
+      "enabled": true,
+      "rootUrl": "https://aws.example.com",
+      "secret": "ANOTHER-SECRET"
+    }
+  ],
+  "users": [
+    {
+      "id": "kc-u-1",
+      "username": "rahul",
+      "firstName": "Rahul",
+      "lastName": "Khanna",
+      "email": "rahul@example.com",
+      "emailVerified": true,
+      "enabled": true,
+      "groups": [
+        {"id": "grp-admins", "name": "admins"}
+      ],
+      "federatedIdentities": [
+        {
+          "identityProvider": "github",
+          "userId": "12345",
+          "userName": "rkhanna"
+        },
+        {
+          "identityProvider": "google",
+          "userId": "g-999",
+          "userName": "rahul@gmail.com"
+        }
+      ],
+      "credentials": [
+        {"type": "password"},
+        {"type": "otp"}
+      ],
+      "grantedClients": ["synology-nas"]
+    },
+    {
+      "id": "kc-u-2",
+      "username": "guest",
+      "firstName": "Guest",
+      "lastName": "User",
+      "email": "guest@example.com",
+      "emailVerified": false,
+      "enabled": true,
+      "groups": [],
+      "federatedIdentities": [],
+      "credentials": [
+        {"type": "password"}
+      ],
+      "grantedClients": []
+    }
+  ]
+}

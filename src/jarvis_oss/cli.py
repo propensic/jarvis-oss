@@ -11,14 +11,17 @@ from pathlib import Path
 
 from jarvis_oss.config import graph_settings, load_sources_config, network_settings
 from jarvis_oss.graph.attribute import DEFAULT_HOME_CIDRS, NetworkConfig
+from jarvis_oss.graph.identity_merge import apply_identity_observations
 from jarvis_oss.graph.ingest import ingest_records
 from jarvis_oss.graph.merge import apply_observations
 from jarvis_oss.graph.models import Assertion, IngestCheckpoint, normalize_key, utcnow
 from jarvis_oss.graph.persist import dump_store, load_store
 from jarvis_oss.graph.store import GraphStore, InMemoryStore, Neo4jStore
 from jarvis_oss.sources.registry import (
+    build_identity_source,
     build_source,
     build_visibility_source,
+    identity_registry,
     source_registry,
     visibility_registry,
 )
@@ -229,6 +232,30 @@ def format_asset_tree(store: GraphStore, uid: str) -> str:
             name = edge.meta.get("name") or edge.target_key
             lines.append(f"    - {name} ({edge.source})")
 
+        mem = store._memory if isinstance(store, Neo4jStore) else store
+        id_lines: list[str] = []
+        seen_people: set[str] = set()
+        for edge in people:
+            pkey = mem.resolve_person_key(edge.target_key)
+            if pkey in seen_people:
+                continue
+            seen_people.add(pkey)
+            accts = mem.accounts_for_person(pkey, include_stale=False)
+            if not accts:
+                continue
+            id_lines.append(f"    - Person: {pkey}")
+            for acct in sorted(accts, key=lambda a: a.key):
+                id_lines.append(f"      - Account: {acct.key}")
+                for fed_edge in mem.identity_edges_for(src_key=acct.key, kind="FEDERATED_AS", include_stale=False):
+                    id_lines.append(f"        - Federated: {fed_edge.dst_key}")
+                for app_edge in mem.identity_edges_for(src_key=acct.key, kind="CAN_ACCESS", include_stale=False):
+                    app = mem.identity_apps.get(app_edge.dst_key)
+                    label = app.name if app else app_edge.dst_key
+                    id_lines.append(f"        - App: {label}")
+        if id_lines:
+            lines.append("  Identities:")
+            lines.extend(id_lines)
+
     apps = [e for e in edges if e.kind == "RUNS_APP"]
     if apps:
         lines.append("  Applications:")
@@ -343,6 +370,148 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_identify(args: argparse.Namespace) -> int:
+    config_path = Path(args.config)
+    configs = load_sources_config(config_path) if config_path.exists() else {}
+    graph = graph_settings(configs) if configs else {}
+    store = build_store(graph)
+
+    names: list[str]
+    if args.all:
+        names = [n for n in identity_registry if configs.get(n) and configs[n].enabled]
+        if not names:
+            names = list(identity_registry)
+    elif args.source:
+        names = [args.source]
+    else:
+        print("specify --source or --all", file=sys.stderr)
+        return 2
+
+    for name in names:
+        cfg = configs.get(name)
+        options = dict(cfg.options) if cfg else {}
+        if cfg and not cfg.enabled and not args.source:
+            continue
+        if cfg is None:
+            from jarvis_oss.sources.base import SourceConfig
+
+            cfg = SourceConfig(name=name, options=options)
+        else:
+            cfg.options.update(options)
+        source = build_identity_source(name, cfg)
+        try:
+            observations = list(source.identify())
+        except (RuntimeError, ValueError, FileNotFoundError, KeyError) as exc:
+            print(f"error ({name}): {exc}", file=sys.stderr)
+            store.close()
+            return 1
+        apply_identity_observations(store, observations)
+        print(f"{name}: {len(observations)} account(s)")
+
+    save_store(store, graph)
+    print(f"people in graph: {len(store.list_people())}")
+    store.close()
+    return 0
+
+
+def format_person_tree(store: GraphStore, key: str) -> str:
+    mem = store._memory if isinstance(store, Neo4jStore) else store
+    mem.hydrate_people_from_edges()
+    resolved = mem.resolve_person_key(key)
+    person = mem.get_person(key)
+    if person is None:
+        return f"person not found: {key}"
+
+    lines: list[str] = [person.display_name or resolved, f"  key: {resolved}"]
+    if key != resolved:
+        lines.append(f"  redirected_from: {key}")
+
+    accounts = mem.accounts_for_person(resolved, include_stale=True)
+    lines.append("  Accounts:")
+    if not accounts:
+        lines.append("    - none")
+    else:
+        for acct in sorted(accounts, key=lambda a: a.key):
+            stale_tag = " [stale]" if acct.stale else ""
+            lines.append(f"    - {acct.key}{stale_tag}")
+            feds = mem.identity_edges_for(src_key=acct.key, kind="FEDERATED_AS", include_stale=False)
+            for fed in feds:
+                lines.append(f"      - federated: {fed.dst_key}")
+            grps = mem.identity_edges_for(src_key=acct.key, kind="MEMBER_OF", include_stale=False)
+            for grp in grps:
+                gnode = mem.identity_groups.get(grp.dst_key)
+                lines.append(f"      - group: {gnode.name if gnode else grp.dst_key}")
+            apps = mem.identity_edges_for(src_key=acct.key, kind="CAN_ACCESS", include_stale=False)
+            for app_edge in apps:
+                anode = mem.identity_apps.get(app_edge.dst_key)
+                lines.append(f"      - app: {anode.name if anode else app_edge.dst_key}")
+
+    devices = mem.assets_assigned_to(resolved)
+    lines.append("  Devices:")
+    if not devices:
+        lines.append("    - none")
+    else:
+        for uid in devices:
+            asset = mem.get_asset(uid)
+            label = asset.display_name if asset and asset.display_name else uid
+            lines.append(f"    - {label} ({uid})")
+
+    score = mem.identity_score_for(resolved)
+    if score:
+        lines.append(f"  Identity Score: {score.score} ({', '.join(score.reasons) or 'none'})")
+
+    assertions = mem.identity_assertions_for(resolved, include_stale=True)
+    if assertions:
+        lines.append("  Assertions:")
+        for a in sorted(assertions, key=lambda x: (x.field, x.stale, x.source, x.value)):
+            stale_tag = " [stale]" if a.stale else ""
+            lines.append(f"    - {a.field}: {a.value} ({a.source}){stale_tag}")
+
+    conflicts = mem.identity_conflicts_for(resolved)
+    lines.append("  Conflicts:")
+    if not conflicts:
+        lines.append("    - none")
+    else:
+        amap = {a.uid: a for a in assertions}
+        seen: set[tuple[str, str, str]] = set()
+        for conflict in conflicts:
+            left = amap.get(conflict.left_uid)
+            right = amap.get(conflict.right_uid)
+            if not left or not right:
+                lines.append(f"    - {conflict.field}: {conflict.left_uid} vs {conflict.right_uid}")
+                continue
+            ckey = (conflict.field, left.value, right.value)
+            if ckey in seen:
+                continue
+            seen.add(ckey)
+            lines.append(
+                f"    - {conflict.field}: {left.value} ({left.source}) vs {right.value} ({right.source})"
+            )
+
+    return "\n".join(lines)
+
+
+def cmd_people(args: argparse.Namespace) -> int:
+    config_path = Path(args.config)
+    configs = load_sources_config(config_path) if config_path.exists() else {}
+    graph = graph_settings(configs) if configs else {}
+    store = build_store(graph)
+    for person in sorted(store.list_people(), key=lambda p: p.key):
+        print(f"{person.key}\t{person.display_name or ''}")
+    store.close()
+    return 0
+
+
+def cmd_person(args: argparse.Namespace) -> int:
+    config_path = Path(args.config)
+    configs = load_sources_config(config_path) if config_path.exists() else {}
+    graph = graph_settings(configs) if configs else {}
+    store = build_store(graph)
+    print(format_person_tree(store, args.key))
+    store.close()
+    return 0
+
+
 def cmd_signals(args: argparse.Namespace) -> int:
     config_path = Path(args.config)
     configs = load_sources_config(config_path) if config_path.exists() else {}
@@ -407,6 +576,22 @@ def main(argv: list[str] | None = None) -> int:
     signals = sub.add_parser("signals", parents=[shared], help="list risk signals")
     signals.add_argument("--all", action="store_true", help="include resolved and expired signals")
     signals.set_defaults(func=cmd_signals)
+
+    identify = sub.add_parser(
+        "identify",
+        parents=[shared],
+        help="ingest identity provider sources into the identity graph",
+    )
+    identify.add_argument("--source", choices=sorted(identity_registry), help="single identity source")
+    identify.add_argument("--all", action="store_true", help="all enabled identity sources")
+    identify.set_defaults(func=cmd_identify)
+
+    people_cmd = sub.add_parser("people", parents=[shared], help="list person keys")
+    people_cmd.set_defaults(func=cmd_people)
+
+    person_cmd = sub.add_parser("person", parents=[shared], help="print person identity tree")
+    person_cmd.add_argument("key")
+    person_cmd.set_defaults(func=cmd_person)
 
     args = parser.parse_args(argv)
     if not getattr(args, "config", None):

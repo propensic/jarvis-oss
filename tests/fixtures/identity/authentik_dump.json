@@ -1,0 +1,33 @@
+{
+  "directory": "home",
+  "observed_at": "2026-12-23T08:05:00Z",
+  "groups": [
+    {"pk": "ak-grp-1", "name": "homelab-admins"}
+  ],
+  "applications": [
+    {
+      "slug": "grafana",
+      "name": "Grafana",
+      "meta_launch_url": "https://grafana.local",
+      "assigned_groups": ["ak-grp-1"]
+    }
+  ],
+  "user_connections": [
+    {
+      "user": "42",
+      "source": {"slug": "github", "name": "GitHub"},
+      "identifier": "12345"
+    }
+  ],
+  "users": [
+    {
+      "pk": "42",
+      "username": "rahul",
+      "name": "Rahul K.",
+      "email": "rahul@example.com",
+      "is_active": true,
+      "groups": ["ak-grp-1"],
+      "mfa_factors": ["webauthn"]
+    }
+  ]
+}

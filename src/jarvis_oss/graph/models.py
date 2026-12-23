@@ -414,3 +414,141 @@ DEFAULT_HOME_CIDRS = (
     "192.168.0.0/16",
     "fc00::/7",
 )
+
+
+# Fragment 3: Identity Graph models
+
+
+@dataclass
+class Directory:
+    key: str
+    source: str
+    name: str | None = None
+
+
+@dataclass
+class Person:
+    key: str
+    display_name: str | None = None
+    merged_into: str | None = None
+    created_at: datetime = field(default_factory=utcnow)
+
+
+@dataclass
+class Account:
+    key: str
+    source: str
+    directory_key: str | None = None
+    account_id: str = ""
+    is_federated: bool = False
+    provider: str | None = None
+    last_seen: datetime = field(default_factory=utcnow)
+    stale: bool = False
+
+
+@dataclass
+class IdentityGroup:
+    key: str
+    source: str
+    directory_key: str
+    name: str
+
+
+@dataclass
+class IdentityApp:
+    key: str
+    source: str
+    directory_key: str
+    name: str
+    url: str | None = None
+    access_model: str = "restricted"  # restricted | open
+    enabled: bool = True
+
+
+@dataclass
+class IdentityEdge:
+    kind: str  # IN_DIRECTORY | HAS_ACCOUNT | FEDERATED_AS | MEMBER_OF | CAN_ACCESS | HOSTED_BY
+    src_key: str
+    dst_key: str
+    source: str
+    observed_at: datetime
+    stale: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def key(self) -> tuple[str, str, str, str]:
+        return (self.kind, self.src_key, self.dst_key, self.source)
+
+
+@dataclass
+class IdentityScore:
+    person_key: str
+    score: int
+    reasons: list[str]
+    computed_at: datetime
+
+
+@dataclass
+class FederatedLinkRef:
+    provider: str
+    external_id: str
+    external_username: str | None = None
+
+
+@dataclass
+class IdentityGroupRef:
+    group_id: str
+    name: str
+
+
+@dataclass
+class IdentityAppRef:
+    app_id: str
+    name: str
+    url: str | None = None
+    access_model: str = "restricted"
+    enabled: bool = True
+
+
+@dataclass
+class IdentityObservation:
+    """Normalized identity facts emitted by one IdP source for one account."""
+
+    source: str
+    directory: str
+    account_id: str
+    observed_at: datetime = field(default_factory=utcnow)
+    username: str | None = None
+    display_name: str | None = None
+    email: str | None = None
+    email_verified: bool | None = None
+    enabled: bool = True
+    mfa_factors: list[str] = field(default_factory=list)
+    groups: list[IdentityGroupRef] = field(default_factory=list)
+    federated_links: list[FederatedLinkRef] = field(default_factory=list)
+    granted_apps: list[IdentityAppRef] = field(default_factory=list)
+    directory_apps: list[IdentityAppRef] = field(default_factory=list)
+
+    @property
+    def directory_key(self) -> str:
+        return f"{self.source}:{self.directory}"
+
+    @property
+    def account_key(self) -> str:
+        return f"{self.source}:{self.directory}:{self.account_id}"
+
+
+@dataclass
+class IdentityChangeSet:
+    directories: list[Directory] = field(default_factory=list)
+    people: list[Person] = field(default_factory=list)
+    accounts: list[Account] = field(default_factory=list)
+    groups: list[IdentityGroup] = field(default_factory=list)
+    apps: list[IdentityApp] = field(default_factory=list)
+    assertions: list[tuple[str, Assertion]] = field(default_factory=list)  # ("person"|"account", Assertion)
+    edges: list[IdentityEdge] = field(default_factory=list)
+    conflicts: list[tuple[str, ConflictPair]] = field(default_factory=list)  # (target_key, ConflictPair)
+    possible_duplicates: list[tuple[str, str]] = field(default_factory=list)
+    scores: list[IdentityScore] = field(default_factory=list)
+    touched_person_keys: set[str] = field(default_factory=set)
+    touched_account_keys: set[str] = field(default_factory=set)

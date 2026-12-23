@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jarvis-oss"
 version = "0.1.0"
-description = "JARVIS open-source fragments: asset discovery and network visibility"
+description = "JARVIS open-source fragments: asset discovery, network visibility, and identity graph"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

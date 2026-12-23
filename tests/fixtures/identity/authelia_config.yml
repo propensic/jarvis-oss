@@ -1,0 +1,15 @@
+access_control:
+  default_policy: deny
+  rules:
+    - domain: "nas.local"
+      subject:
+        - "group:admins"
+      policy: two_factor
+    - domain: "blocked.local"
+      subject:
+        - "group:viewers"
+      policy: deny
+    - domain: "status.local"
+      subject:
+        - "group:viewers"
+      policy: one_factor

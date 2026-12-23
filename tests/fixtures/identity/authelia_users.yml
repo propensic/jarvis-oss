@@ -1,0 +1,15 @@
+users:
+  rahul:
+    disabled: false
+    displayname: "Rahul"
+    password: "$argon2id$v=19$m=65536,t=3,p=4$SECRET_HASH_MUST_NOT_LEAK"
+    email: "rahul@example.com"
+    groups:
+      - admins
+      - dev
+  localonly:
+    disabled: false
+    displayname: "Rahul"
+    password: "$argon2id$v=19$m=65536,t=3,p=4$ANOTHER_SECRET_HASH"
+    groups:
+      - viewers
