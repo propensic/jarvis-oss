@@ -1,0 +1,18 @@
+{
+  "observed_at": "2026-12-23T09:00:00+00:00",
+  "url": "http://nodered.local:1880",
+  "flows": [
+    {"id": "tab1", "type": "tab", "label": "Doorbell flow", "disabled": false},
+    {"id": "tab2", "type": "tab", "label": "Old flow", "disabled": true},
+    {"id": "ha1", "type": "server", "name": "Home Assistant", "credentials": {"access_token": "nr-secret-token"}},
+    {"id": "b1", "type": "mqtt-broker", "broker": "192.168.1.10", "credentials": {"user": "nr", "password": "nr-mqtt-password"}},
+    {"id": "n1", "type": "server-state-changed", "z": "tab1", "server": "ha1", "entityidfilter": "binary_sensor.hallway_motion", "entityidfiltertype": "exact"},
+    {"id": "n2", "type": "api-call-service", "z": "tab1", "server": "ha1", "domain": "lock", "service": "lock", "entityId": ["lock.front_door_lock"]},
+    {"id": "n3", "type": "api-call-service", "z": "tab1", "server": "ha1", "domain": "light", "service": "turn_on", "entityId": "{{payload.entity}}"},
+    {"id": "n4", "type": "mqtt in", "z": "tab1", "topic": "zigbee2mqtt/hallway", "broker": "b1"},
+    {"id": "n5", "type": "http request", "z": "tab1", "url": "https://api.example.com/notify?token=nr-http-secret"},
+    {"id": "n6", "type": "function", "z": "tab1", "func": "const apiKey = 'nr-function-secret'; return msg;"},
+    {"id": "n8", "type": "api-current-state", "z": "tab1", "server": "ha1", "entity_id": "person.rahul"},
+    {"id": "n7", "type": "trigger-state", "z": "tab2", "server": "ha1", "entityid": "sensor.garden", "entityidfiltertype": "substring"}
+  ]
+}

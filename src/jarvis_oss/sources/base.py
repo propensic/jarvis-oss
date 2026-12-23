@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Iterator
 
 from jarvis_oss.graph.models import (
+    AutomationRef,
+    AutomationSnapshot,
+    StateChangeRecord,
     DnsRecord,
     FlowRecord,
     HostSighting,
@@ -56,3 +60,44 @@ class IdentitySource(ABC):
     @abstractmethod
     def identify(self) -> Iterator[IdentityObservation]:
         """Yield normalized identity observations. Must not write to the graph."""
+
+
+class AutomationSource(ABC):
+    """Read-only automation hub. Never calls services, sends commands, or deploys flows."""
+
+    name: str
+
+    def __init__(self, config: SourceConfig) -> None:
+        self.config = config
+        self._snapshot: AutomationSnapshot | None = None
+
+    @property
+    def instance(self) -> str:
+        return str(self.config.options.get("instance") or "home")
+
+    @property
+    def include_presence(self) -> bool:
+        return bool(self.config.options.get("include_presence", False))
+
+    @abstractmethod
+    def load_snapshot(self) -> AutomationSnapshot:
+        """Read devices, entities, areas, and automations. Must not write to the graph."""
+
+    def snapshot(self) -> AutomationSnapshot:
+        if self._snapshot is None:
+            self._snapshot = self.load_snapshot()
+        return self._snapshot
+
+    def discover_devices(self) -> list[Observation]:
+        return list(self.snapshot().devices)
+
+    def automations(self) -> list[AutomationRef]:
+        return list(self.snapshot().automations)
+
+    def history(self, since: datetime, until: datetime) -> list[StateChangeRecord]:
+        """Bounded state-change history. Sources without history return nothing."""
+        return []
+
+    def reference_time(self) -> datetime | None:
+        """Recorded dumps report their own observed_at so fixture runs are deterministic."""
+        return None

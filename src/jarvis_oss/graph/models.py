@@ -75,8 +75,90 @@ SCALAR_FIELDS = frozenset(
         "status",
         "site",
         "mac",
+        "radio_id",
+        "firmware",
     }
 )
+
+# Display-only facts that are never merge keys and never compared across sources.
+NON_CONFLICT_FIELDS = frozenset({"radio_local_id"})
+
+
+def _parse_int(value: object, *, base: int = 10) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    try:
+        if text.startswith("0x"):
+            return int(text[2:], 16)
+        return int(text, base)
+    except ValueError:
+        return None
+
+
+def _hex_only(value: object) -> str:
+    return "".join(ch for ch in str(value or "").lower() if ch in "0123456789abcdef")
+
+
+def normalize_eui64(value: object) -> str | None:
+    text = str(value or "").strip().lower()
+    if text.startswith("0x"):
+        text = text[2:]
+    hex_only = _hex_only(text)
+    if len(hex_only) != 16 or hex_only in {"0" * 16, "f" * 16}:
+        return None
+    return ":".join(hex_only[i : i + 2] for i in range(0, 16, 2))
+
+
+def normalize_radio_id(protocol: str, **parts: object) -> str | None:
+    """Return a globally scoped radio id, or None when a scope part is missing.
+
+    zigbee: eui64 (16 hex digits), optional coordinators (EUI-64s to reject)
+    matter: fabric_id + node_id (hex)
+    zwave: home_id (nonzero 32-bit) + node_id
+    """
+    proto = (protocol or "").strip().lower()
+    if proto == "zigbee":
+        eui = normalize_eui64(parts.get("eui64"))
+        if eui is None:
+            return None
+        coordinators = {normalize_eui64(c) for c in (parts.get("coordinators") or [])}  # type: ignore[union-attr]
+        if eui in coordinators:
+            return None
+        return f"zigbee:{eui}"
+    if proto == "matter":
+        fabric = _parse_int(parts.get("fabric_id"), base=16)
+        node = _parse_int(parts.get("node_id"), base=16)
+        if not fabric or not node or fabric < 0 or node < 0:
+            return None
+        return f"matter:{fabric:x}:{node:x}"
+    if proto == "zwave":
+        home = _parse_int(parts.get("home_id"), base=int(parts.get("home_base") or 10))  # type: ignore[arg-type]
+        node = _parse_int(parts.get("node_id"))
+        if not home or home > 0xFFFFFFFF or home < 0:
+            return None
+        if not node or node < 1 or node > 4000:
+            return None
+        return f"zwave:{home:08x}:{node}"
+    return None
+
+
+def radio_local_id(protocol: str, local_id: object) -> str | None:
+    text = str(local_id if local_id is not None else "").strip().lower()
+    if not text:
+        return None
+    return f"{(protocol or '').strip().lower()}:node:{text}"
+
+
+def normalize_zwave_fingerprint(manufacturer: object, product_type: object, product_id: object, *, base: int) -> str | None:
+    values = [_parse_int(v, base=base) for v in (manufacturer, product_type, product_id)]
+    if any(v is None for v in values):
+        return None
+    return ":".join(f"0x{v:04x}" for v in values)  # type: ignore[str-format]
 
 
 @dataclass
@@ -552,3 +634,196 @@ class IdentityChangeSet:
     scores: list[IdentityScore] = field(default_factory=list)
     touched_person_keys: set[str] = field(default_factory=set)
     touched_account_keys: set[str] = field(default_factory=set)
+
+
+# Fragment 4: Device Automation models
+
+PRESENCE_DOMAINS = frozenset({"person", "device_tracker", "zone"})
+DEFAULT_HISTORY_DOMAINS = (
+    "binary_sensor",
+    "lock",
+    "cover",
+    "alarm_control_panel",
+    "climate",
+    "switch",
+    "light",
+    "update",
+)
+
+
+@dataclass
+class AutomationHub:
+    key: str  # {source}:{instance}
+    source: str
+    instance: str
+    url: str | None = None
+    name: str | None = None
+    last_seen: datetime = field(default_factory=utcnow)
+    stale: bool = False
+
+
+@dataclass
+class Area:
+    key: str  # {source}:{instance}:{area_id}
+    source: str
+    hub_key: str
+    area_id: str
+    name: str | None = None
+    stale: bool = False
+
+
+@dataclass
+class Entity:
+    key: str  # {source}:{instance}:{entity_id_or_item}
+    source: str
+    hub_key: str
+    entity_id: str
+    domain: str
+    name: str | None = None
+    device_class: str | None = None
+    unit: str | None = None
+    state: str | None = None
+    last_changed: datetime | None = None
+    available: bool = True
+    last_seen: datetime = field(default_factory=utcnow)
+    stale: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Automation:
+    key: str  # {source}:{instance}:{automation_id}
+    source: str
+    hub_key: str
+    automation_id: str
+    name: str | None = None
+    enabled: bool = True
+    mode: str | None = None
+    unresolved_refs: int = 0
+    last_seen: datetime = field(default_factory=utcnow)
+    stale: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class StateChange:
+    uid: str  # {entity_key}@{last_changed_iso}
+    entity_key: str
+    source: str
+    from_state: str | None
+    to_state: str | None
+    at: datetime
+
+
+@dataclass
+class AutomationEdge:
+    # HAS_ENTITY | MANAGED_BY | IN_AREA | IN_HUB | DEFINED_IN | TRIGGERED_BY | READS | ACTS_ON | CHANGED | RUNS_ON
+    kind: str
+    src_key: str
+    dst_key: str
+    source: str
+    observed_at: datetime
+    stale: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def key(self) -> tuple[str, str, str, str]:
+        return (self.kind, self.src_key, self.dst_key, self.source)
+
+
+@dataclass
+class AutomationScore:
+    asset_uid: str
+    score: int
+    reasons: list[str]
+    computed_at: datetime
+
+
+@dataclass
+class AreaRef:
+    area_id: str
+    name: str | None = None
+
+
+@dataclass
+class EntityRef:
+    entity_id: str
+    domain: str
+    device_id: str | None = None
+    name: str | None = None
+    device_class: str | None = None
+    unit: str | None = None
+    state: str | None = None
+    last_changed: datetime | None = None
+    available: bool = True
+    attributes: dict[str, Any] = field(default_factory=dict)  # allowlisted only
+
+
+@dataclass
+class AutomationRef:
+    automation_id: str
+    name: str | None = None
+    enabled: bool = True
+    mode: str | None = None
+    triggers: list[str] = field(default_factory=list)  # full entity keys
+    reads: list[str] = field(default_factory=list)
+    acts_on: list[str] = field(default_factory=list)
+    unresolved_refs: int = 0
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AutomationSnapshot:
+    """One read-only sync of a hub. Devices are Fragment 1 observations."""
+
+    source: str
+    instance: str
+    observed_at: datetime = field(default_factory=utcnow)
+    url: str | None = None
+    name: str | None = None
+    devices: list[Observation] = field(default_factory=list)
+    device_areas: dict[str, str] = field(default_factory=dict)  # device source_id -> area_id
+    areas: list[AreaRef] = field(default_factory=list)
+    entities: list[EntityRef] = field(default_factory=list)
+    automations: list[AutomationRef] = field(default_factory=list)
+    asserts_devices: bool = True
+
+    @property
+    def hub_key(self) -> str:
+        return f"{self.source}:{self.instance}"
+
+    def entity_key(self, entity_id: str) -> str:
+        return f"{self.source}:{self.instance}:{entity_id}"
+
+
+@dataclass
+class StateChangeRecord:
+    source: str
+    instance: str
+    entity_id: str
+    domain: str
+    at: datetime
+    to_state: str | None
+    from_state: str | None = None
+
+    @property
+    def entity_key(self) -> str:
+        return f"{self.source}:{self.instance}:{self.entity_id}"
+
+    @property
+    def record_id(self) -> str:
+        return f"{self.entity_key}@{ensure_aware(self.at).isoformat()}"
+
+
+@dataclass
+class AutomationChangeSet:
+    hubs: list[AutomationHub] = field(default_factory=list)
+    areas: list[Area] = field(default_factory=list)
+    entities: list[Entity] = field(default_factory=list)
+    automations: list[Automation] = field(default_factory=list)
+    edges: list[AutomationEdge] = field(default_factory=list)
+    state_changes: list[StateChange] = field(default_factory=list)
+    pruned_state_changes: list[str] = field(default_factory=list)
+    applied: list[AppliedRecord] = field(default_factory=list)
+    scores: list[AutomationScore] = field(default_factory=list)
+    touched_asset_uids: set[str] = field(default_factory=set)

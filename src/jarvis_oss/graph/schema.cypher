@@ -61,3 +61,23 @@ FOR (a:IdentityApp) REQUIRE a.key IS UNIQUE;
 
 CREATE CONSTRAINT identity_score_person_key IF NOT EXISTS
 FOR (s:IdentityScore) REQUIRE s.person_key IS UNIQUE;
+
+// Fragment 4 device automation
+
+CREATE CONSTRAINT automation_hub_key IF NOT EXISTS
+FOR (h:AutomationHub) REQUIRE h.key IS UNIQUE;
+
+CREATE CONSTRAINT entity_key IF NOT EXISTS
+FOR (e:Entity) REQUIRE e.key IS UNIQUE;
+
+CREATE CONSTRAINT area_key IF NOT EXISTS
+FOR (a:Area) REQUIRE a.key IS UNIQUE;
+
+CREATE CONSTRAINT automation_key IF NOT EXISTS
+FOR (a:Automation) REQUIRE a.key IS UNIQUE;
+
+CREATE CONSTRAINT state_change_uid IF NOT EXISTS
+FOR (s:StateChange) REQUIRE s.uid IS UNIQUE;
+
+CREATE CONSTRAINT automation_score_asset_uid IF NOT EXISTS
+FOR (s:AutomationScore) REQUIRE s.asset_uid IS UNIQUE;

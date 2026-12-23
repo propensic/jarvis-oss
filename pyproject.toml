@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jarvis-oss"
 version = "0.1.0"
-description = "JARVIS open-source fragments: asset discovery, network visibility, and identity graph"
+description = "JARVIS open-source fragments: asset discovery, network visibility, identity graph, and device automation"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -13,6 +13,7 @@ dependencies = [
   "httpx>=0.27",
   "neo4j>=5.20",
   "pyyaml>=6.0",
+  "websockets>=12",
 ]
 
 [project.optional-dependencies]

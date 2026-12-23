@@ -1,4 +1,4 @@
-"""jarvis-oss CLI — discover assets, observe network visibility, print trees."""
+"""jarvis-oss CLI — discover assets, observe network visibility, identity, automation, print trees."""
 
 from __future__ import annotations
 
@@ -11,13 +11,21 @@ from pathlib import Path
 
 from jarvis_oss.config import graph_settings, load_sources_config, network_settings
 from jarvis_oss.graph.attribute import DEFAULT_HOME_CIDRS, NetworkConfig
+from jarvis_oss.graph.automation_merge import (
+    DEFAULT_HISTORY_MAX_PER_ENTITY,
+    apply_automation_snapshot,
+    apply_state_history,
+    history_since,
+)
 from jarvis_oss.graph.identity_merge import apply_identity_observations
 from jarvis_oss.graph.ingest import ingest_records
 from jarvis_oss.graph.merge import apply_observations
-from jarvis_oss.graph.models import Assertion, IngestCheckpoint, normalize_key, utcnow
+from jarvis_oss.graph.models import DEFAULT_HISTORY_DOMAINS, Assertion, IngestCheckpoint, normalize_key, utcnow
 from jarvis_oss.graph.persist import dump_store, load_store
 from jarvis_oss.graph.store import GraphStore, InMemoryStore, Neo4jStore
 from jarvis_oss.sources.registry import (
+    automation_registry,
+    build_automation_source,
     build_identity_source,
     build_source,
     build_visibility_source,
@@ -315,10 +323,16 @@ def format_asset_tree(store: GraphStore, uid: str) -> str:
         if historical:
             lines.append(f"  Historical signals: {historical}")
 
+    mem = store._memory if isinstance(store, Neo4jStore) else store
+    lines.extend(format_automation_section(mem, resolved))
+
     if risk:
         lines.append(f"  Risk Score: {risk.score} ({', '.join(risk.reasons) or 'none'})")
     if sentinel:
         lines.append(f"  Sentinel Score: {sentinel.score} ({', '.join(sentinel.reasons) or 'none'})")
+    auto_score = mem.automation_score_for(resolved)
+    if auto_score:
+        lines.append(f"  Automation Score: {auto_score.score} ({', '.join(auto_score.reasons) or 'none'})")
 
     lines.append("  Sources:")
     for src in sorted(sources, key=lambda s: s.key):
@@ -347,6 +361,213 @@ def format_asset_tree(store: GraphStore, uid: str) -> str:
             )
 
     return "\n".join(lines)
+
+
+RECENT_CHANGES = 5
+
+
+def format_automation_section(mem: InMemoryStore, uid: str) -> list[str]:
+    entities = mem.entities_for_asset(uid)
+    hubs_run = [e.src_key for e in mem.automation_edges_for(kind="RUNS_ON") if mem.resolve_uid(e.dst_key) == uid]
+    areas = [e for e in mem.automation_edges_for(kind="IN_AREA") if mem.resolve_uid(e.src_key) == uid]
+    if not entities and not hubs_run and not areas:
+        return []
+    lines = ["  Automation:"]
+    for hub_key in sorted(hubs_run):
+        lines.append(f"    - Runs hub: {hub_key}")
+    hub_keys = sorted({e.hub_key for e in entities})
+    for hub_key in hub_keys:
+        lines.append(f"    - Hub: {hub_key}")
+    for edge in sorted(areas, key=lambda e: e.dst_key):
+        area = mem.areas.get(edge.dst_key)
+        label = area.name if area and area.name else edge.dst_key
+        lines.append(f"    - Area: {label} ({edge.dst_key})")
+    if entities:
+        lines.append("    - Entities:")
+        for entity in entities:
+            state = entity.state if entity.state is not None else "-"
+            tag = "" if entity.available else "  [unavailable]"
+            lines.append(f"      - {entity.entity_id} = {state} ({entity.source}){tag}")
+    rule_lines: list[str] = []
+    for entity in entities:
+        for kind, verb in (("TRIGGERED_BY", "triggered by"), ("READS", "reads"), ("ACTS_ON", "acts on")):
+            for edge in mem.automation_edges_for(dst_key=entity.key, kind=kind):
+                auto = mem.automations.get(edge.src_key)
+                name = auto.name if auto and auto.name else edge.src_key
+                disabled = "" if not auto or auto.enabled else " [disabled]"
+                rule_lines.append(f"      - {name} ({edge.src_key}) {verb} {entity.entity_id}{disabled}")
+    if rule_lines:
+        lines.append("    - Automations:")
+        lines.extend(sorted(set(rule_lines)))
+    changes = sorted(
+        (c for e in entities for c in mem.state_changes_for(e.key)),
+        key=lambda c: c.at,
+        reverse=True,
+    )[:RECENT_CHANGES]
+    if changes:
+        lines.append("    - Recent changes:")
+        for change in changes:
+            entity_id = change.entity_key.rsplit(":", 1)[-1]
+            lines.append(f"      - {entity_id}: {change.from_state or '-'} -> {change.to_state or '-'} at {change.at.isoformat()}")
+    return lines
+
+
+def format_rule(store: GraphStore, key: str) -> str:
+    mem = store._memory if isinstance(store, Neo4jStore) else store
+    auto = mem.automations.get(key)
+    if auto is None:
+        return f"automation not found: {key}"
+    lines = [auto.name or key, f"  key: {key}", f"  hub: {auto.hub_key}", f"  enabled: {str(auto.enabled).lower()}"]
+    if auto.mode:
+        lines.append(f"  mode: {auto.mode}")
+    if auto.stale:
+        lines.append("  stale: true")
+    for kind, title in (("TRIGGERED_BY", "Triggers"), ("READS", "Reads"), ("ACTS_ON", "Targets")):
+        edges = mem.automation_edges_for(src_key=key, kind=kind)
+        lines.append(f"  {title}:")
+        if not edges:
+            lines.append("    - none")
+            continue
+        for edge in sorted(edges, key=lambda e: e.dst_key):
+            entity = mem.entities.get(edge.dst_key)
+            state = f" = {entity.state}" if entity and entity.state is not None else ""
+            lines.append(f"    - {edge.dst_key}{state}")
+            asset_uid = mem.asset_for_entity(edge.dst_key)
+            if asset_uid:
+                asset = mem.get_asset(asset_uid)
+                label = asset.display_name if asset and asset.display_name else asset_uid
+                lines.append(f"      asset: {label} ({asset_uid})")
+                owners = [e for e in mem.edges_for(asset_uid) if e.kind == "ASSIGNED_TO"]
+                for owner in owners:
+                    lines.append(f"      owner: {owner.meta.get('name') or owner.target_key} ({owner.source})")
+    lines.append(f"  Unresolved refs: {auto.unresolved_refs}")
+    for meta_key in ("mqtt_topics", "http_hosts"):
+        values = auto.meta.get(meta_key) or []
+        if values:
+            lines.append(f"  {meta_key}: {', '.join(values)}")
+    return "\n".join(lines)
+
+
+def cmd_automation(args: argparse.Namespace) -> int:
+    config_path = Path(args.config)
+    configs = load_sources_config(config_path) if config_path.exists() else {}
+    graph = graph_settings(configs) if configs else {}
+    network = network_config_from(network_settings(configs) if configs else {})
+    store = build_store(graph)
+
+    names: list[str]
+    if args.all:
+        names = [n for n in automation_registry if configs.get(n) and configs[n].enabled]
+        if not names:
+            names = list(automation_registry)
+    elif args.source:
+        names = [args.source]
+    else:
+        print("specify --source or --all", file=sys.stderr)
+        return 2
+
+    for name in names:
+        cfg = configs.get(name)
+        options = dict(cfg.options) if cfg else {}
+        if cfg and not cfg.enabled and not args.source:
+            continue
+        if cfg is None:
+            from jarvis_oss.sources.base import SourceConfig
+
+            cfg = SourceConfig(name=name, options=options)
+        else:
+            cfg.options.update(options)
+        source = build_automation_source(name, cfg)
+        try:
+            snapshot = source.snapshot()
+            now = source.reference_time() or utcnow()
+            apply_automation_snapshot(store, snapshot, now=now)
+            print(
+                f"{name}: {len(snapshot.devices)} device(s), {len(snapshot.entities)} entities, "
+                f"{len(snapshot.automations)} automation(s)"
+            )
+            if args.history:
+                opts = cfg.options
+                since = history_since(
+                    store,
+                    name,
+                    source.instance,
+                    now=now,
+                    window=timedelta(hours=float(opts.get("history_window") or 24)),
+                    lookback=network.lookback,
+                )
+                records = source.history(since, now)
+                stats = apply_state_history(
+                    store,
+                    records,
+                    source=name,
+                    instance=source.instance,
+                    now=now,
+                    retain=timedelta(days=float(opts.get("history_retain") or 7)),
+                    max_per_entity=int(opts.get("history_max_per_entity") or DEFAULT_HISTORY_MAX_PER_ENTITY),
+                    domains=opts.get("history_domains") or DEFAULT_HISTORY_DOMAINS,
+                    include_presence=source.include_presence,
+                )
+                print(
+                    f"{name}: history {stats['applied']} applied, {stats['skipped']} skipped, "
+                    f"{stats['filtered']} filtered, {stats['pruned']} pruned"
+                )
+        except (RuntimeError, ValueError, FileNotFoundError, KeyError) as exc:
+            print(f"error ({name}): {exc}", file=sys.stderr)
+            store.close()
+            return 1
+
+    save_store(store, graph)
+    print(f"assets in graph: {len(store.list_assets())}")
+    store.close()
+    return 0
+
+
+def cmd_automations(args: argparse.Namespace) -> int:
+    config_path = Path(args.config)
+    configs = load_sources_config(config_path) if config_path.exists() else {}
+    graph = graph_settings(configs) if configs else {}
+    store = build_store(graph)
+    mem = store._memory if isinstance(store, Neo4jStore) else store
+    for auto in sorted(mem.automations.values(), key=lambda a: a.key):
+        flags = []
+        if not auto.enabled:
+            flags.append("disabled")
+        if auto.stale:
+            flags.append("stale")
+        suffix = f"\t[{', '.join(flags)}]" if flags else ""
+        print(f"{auto.key}\t{auto.name or ''}{suffix}")
+    store.close()
+    return 0
+
+
+def cmd_rule(args: argparse.Namespace) -> int:
+    config_path = Path(args.config)
+    configs = load_sources_config(config_path) if config_path.exists() else {}
+    graph = graph_settings(configs) if configs else {}
+    store = build_store(graph)
+    print(format_rule(store, args.key))
+    store.close()
+    return 0
+
+
+def cmd_areas(args: argparse.Namespace) -> int:
+    config_path = Path(args.config)
+    configs = load_sources_config(config_path) if config_path.exists() else {}
+    graph = graph_settings(configs) if configs else {}
+    store = build_store(graph)
+    mem = store._memory if isinstance(store, Neo4jStore) else store
+    by_hub: dict[str, list] = defaultdict(list)
+    for area in mem.areas.values():
+        by_hub[area.hub_key].append(area)
+    for hub_key in sorted(by_hub):
+        print(hub_key)
+        for area in sorted(by_hub[hub_key], key=lambda a: a.key):
+            assets = [e.src_key for e in mem.automation_edges_for(dst_key=area.key, kind="IN_AREA")]
+            stale = " [stale]" if area.stale else ""
+            print(f"  {area.key}\t{area.name or ''}\tassets={len(set(assets))}{stale}")
+    store.close()
+    return 0
 
 
 def cmd_asset(args: argparse.Namespace) -> int:
@@ -592,6 +813,26 @@ def main(argv: list[str] | None = None) -> int:
     person_cmd = sub.add_parser("person", parents=[shared], help="print person identity tree")
     person_cmd.add_argument("key")
     person_cmd.set_defaults(func=cmd_person)
+
+    automation = sub.add_parser(
+        "automation",
+        parents=[shared],
+        help="ingest device automation hubs (read-only) into the asset graph",
+    )
+    automation.add_argument("--source", choices=sorted(automation_registry), help="single automation source")
+    automation.add_argument("--all", action="store_true", help="all enabled automation sources")
+    automation.add_argument("--history", action="store_true", help="also pull bounded state-change history")
+    automation.set_defaults(func=cmd_automation)
+
+    automations_cmd = sub.add_parser("automations", parents=[shared], help="list automation keys")
+    automations_cmd.set_defaults(func=cmd_automations)
+
+    rule_cmd = sub.add_parser("rule", parents=[shared], help="print an automation's triggers, reads, and targets")
+    rule_cmd.add_argument("key")
+    rule_cmd.set_defaults(func=cmd_rule)
+
+    areas_cmd = sub.add_parser("areas", parents=[shared], help="list areas per automation hub")
+    areas_cmd.set_defaults(func=cmd_areas)
 
     args = parser.parse_args(argv)
     if not getattr(args, "config", None):

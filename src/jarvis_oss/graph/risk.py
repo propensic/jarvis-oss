@@ -9,6 +9,7 @@ from jarvis_oss.graph.store import GraphStore
 
 INVENTORY_SOURCES = frozenset({"netbox", "snipeit", "glpi", "openaudit"})
 SCAN_SOURCES = frozenset({"nmap", "zabbix"})
+AUTOMATION_SOURCES = frozenset({"homeassistant", "openhab"})
 STALE_AFTER = timedelta(days=14)
 
 
@@ -35,7 +36,15 @@ def compute_risk(store: GraphStore, asset_uid: str, *, now: datetime | None = No
         score += 40
         reasons.append("unmanaged")
 
-    if not any(e.kind == "ASSIGNED_TO" and not e.stale for e in edges):
+    # Radio-only automation devices (bulbs, sensors) are not personally owned and carry no serial.
+    radio_only = (
+        bool(source_names)
+        and source_names <= AUTOMATION_SOURCES
+        and not any(a.field == "mac" and not a.stale for a in assertions)
+        and not any(e.kind == "HAS_IP" and not e.stale for e in edges)
+    )
+
+    if not radio_only and not any(e.kind == "ASSIGNED_TO" and not e.stale for e in edges):
         score += 20
         reasons.append("no_owner")
 
@@ -55,7 +64,7 @@ def compute_risk(store: GraphStore, asset_uid: str, *, now: datetime | None = No
         k in {"device", "computer", "hardware", "laptop", "server", "phone", "printer"}
         for k in kinds
     )
-    if hardwareish and not serials:
+    if hardwareish and not serials and not radio_only:
         score += 10
         reasons.append("no_serial")
 

@@ -6,6 +6,7 @@ from collections import defaultdict
 from hashlib import sha1
 
 from jarvis_oss.graph.models import (
+    NON_CONFLICT_FIELDS,
     Assertion,
     Asset,
     AssetSource,
@@ -122,18 +123,87 @@ def resolve_asset_uid(store: GraphStore, obs: Observation, changeset: ChangeSet)
                 if site or _shares_ip(store, changeset, assertion.asset_uid, obs):
                     candidates[assertion.asset_uid] = candidates.get(assertion.asset_uid, "hostname")
 
-    if not candidates:
-        uid = new_uid("asset")
-        return uid, []
+    radio_accepted, radio_rejected = _radio_holders(store, obs, changeset)
 
-    if len(candidates) == 1:
-        return next(iter(candidates)), []
+    if candidates:
+        if len(candidates) == 1:
+            primary = next(iter(candidates))
+            duplicates: list[tuple[str, str]] = []
+        else:
+            # Strong-key clash: do not collapse; pick first by stable order and mark duplicates
+            ordered = sorted(candidates.items(), key=lambda kv: (kv[1], kv[0]))
+            primary = ordered[0][0]
+            duplicates = [(primary, other) for other, _ in ordered[1:]]
+        # Serial/MAC/tag/hostname win over radio id; other radio holders stay separate.
+        for holder in radio_accepted + radio_rejected:
+            if holder != primary and holder not in candidates:
+                duplicates.append((primary, holder))
+        return primary, duplicates
 
-    # Strong-key clash: do not collapse; pick first by stable order and mark duplicates
-    ordered = sorted(candidates.items(), key=lambda kv: (kv[1], kv[0]))
-    primary = ordered[0][0]
-    duplicates = [(primary, other) for other, _ in ordered[1:]]
-    return primary, duplicates
+    if radio_accepted:
+        primary = radio_accepted[0]
+        duplicates = [(primary, other) for other in radio_accepted[1:]]
+        duplicates.extend((primary, other) for other in radio_rejected)
+        return primary, duplicates
+
+    uid = new_uid("asset")
+    return uid, [(uid, other) for other in radio_rejected]
+
+
+def _obs_radio_id(obs: Observation) -> str | None:
+    value = normalize_value(obs.fields.get("radio_id"))
+    return value.lower() if value else None
+
+
+def _alnum(value: str | None) -> str:
+    return "".join(ch for ch in (value or "").casefold() if ch.isalnum())
+
+
+def _names_compatible(left: str | None, right: str | None) -> bool:
+    a, b = _alnum(left), _alnum(right)
+    if not a or not b:
+        return True
+    return a == b or a in b or b in a
+
+
+def _radio_fingerprint_ok(store: GraphStore, changeset: ChangeSet, asset_uid: str, obs: Observation) -> bool:
+    """Reject a radio-id match when live serial/manufacturer/model/fingerprint disagree (reused or cloned ids)."""
+    live = [a for a in store.assertions_for(asset_uid) if not a.stale]
+    live.extend(a for a in changeset.assertions if a.asset_uid == asset_uid and not a.stale)
+    serial = normalize_serial(obs.fields.get("serial"))
+    if serial and any(a.field == "serial" and normalize_serial(a.value) not in (None, serial) for a in live):
+        return False
+    for field in ("manufacturer", "model"):
+        incoming = normalize_value(obs.fields.get(field))
+        if not incoming:
+            continue
+        for a in live:
+            if a.field == field and not _names_compatible(a.value, incoming):
+                return False
+    fingerprint = normalize_key(obs.fields.get("radio_fingerprint"))
+    if fingerprint:
+        for a in live:
+            if a.field == "radio_fingerprint" and normalize_key(a.value) != fingerprint:
+                return False
+    return True
+
+
+def _radio_holders(store: GraphStore, obs: Observation, changeset: ChangeSet) -> tuple[list[str], list[str]]:
+    radio = _obs_radio_id(obs)
+    if not radio:
+        return [], []
+    holders = set(store.find_asset_by_radio_id(radio))
+    for assertion in _pending_assertions(changeset, field="radio_id"):
+        if (normalize_value(assertion.value) or "").lower() == radio:
+            holders.add(assertion.asset_uid)
+    accepted: list[str] = []
+    rejected: list[str] = []
+    for holder in sorted(holders):
+        if _radio_fingerprint_ok(store, changeset, holder, obs):
+            accepted.append(holder)
+        else:
+            rejected.append(holder)
+    return accepted, rejected
 
 
 def _pending_assertions(changeset: ChangeSet, field: str) -> list[Assertion]:
@@ -315,6 +385,8 @@ def apply_observations(store: GraphStore, observations: list[Observation]) -> Ch
                 by_field[a.field].append(a)
 
         for field, items in by_field.items():
+            if field in NON_CONFLICT_FIELDS:
+                continue
             for i, left in enumerate(items):
                 for right in items[i + 1 :]:
                     lv = normalize_key(left.value) if field in {"name", "os", "status", "site", "kind", "asset_tag", "manufacturer", "model"} else (

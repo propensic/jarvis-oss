@@ -7,12 +7,21 @@ from typing import Type
 from jarvis_oss.sources.arkime import ArkimeSource
 from jarvis_oss.sources.authelia import AutheliaSource
 from jarvis_oss.sources.authentik import AuthentikSource
-from jarvis_oss.sources.base import DiscoverySource, IdentitySource, SourceConfig, VisibilitySource
+from jarvis_oss.sources.base import (
+    AutomationSource,
+    DiscoverySource,
+    IdentitySource,
+    SourceConfig,
+    VisibilitySource,
+)
 from jarvis_oss.sources.glpi import GlpiSource
+from jarvis_oss.sources.homeassistant import HomeAssistantSource
 from jarvis_oss.sources.keycloak import KeycloakSource
 from jarvis_oss.sources.netbox import NetboxSource
 from jarvis_oss.sources.nmap import NmapSource
+from jarvis_oss.sources.nodered import NodeRedSource
 from jarvis_oss.sources.openaudit import OpenAuditSource
+from jarvis_oss.sources.openhab import OpenHABSource
 from jarvis_oss.sources.snipeit import SnipeITSource
 from jarvis_oss.sources.suricata import SuricataSource
 from jarvis_oss.sources.wazuh import WazuhSource
@@ -44,6 +53,22 @@ identity_registry: dict[str, Type[IdentitySource]] = {
     "zitadel": ZitadelSource,
     "authelia": AutheliaSource,
 }
+
+
+automation_registry: dict[str, Type[AutomationSource]] = {
+    "homeassistant": HomeAssistantSource,
+    "openhab": OpenHABSource,
+    "nodered": NodeRedSource,
+}
+
+
+def build_automation_source(name: str, config: SourceConfig | None = None, **options) -> AutomationSource:
+    if name not in automation_registry:
+        raise KeyError(f"unknown automation source: {name}")
+    cfg = config or SourceConfig(name=name, options=options)
+    if options:
+        cfg.options.update(options)
+    return automation_registry[name](cfg)
 
 
 def build_source(name: str, config: SourceConfig | None = None, **options) -> DiscoverySource:

@@ -11,13 +11,20 @@ from typing import Any
 from jarvis_oss.graph.models import (
     Account,
     AppliedRecord,
+    Area,
     Assertion,
     Asset,
     AssetSource,
+    Automation,
+    AutomationEdge,
+    AutomationHub,
+    AutomationScore,
     CommWith,
     ConflictPair,
     Directory,
     EdgeFact,
+    Entity,
+    StateChange,
     IdentityApp,
     IdentityEdge,
     IdentityGroup,
@@ -305,6 +312,96 @@ def dump_store(store: InMemoryStore, path: Path) -> None:
             for s in store.identity_scores.values()
         ],
         "identity_possible_duplicates": [list(pair) for pair in store.identity_possible_duplicates],
+        "automation_hubs": [
+            {
+                "key": h.key,
+                "source": h.source,
+                "instance": h.instance,
+                "url": h.url,
+                "name": h.name,
+                "last_seen": _dt(h.last_seen),
+                "stale": h.stale,
+            }
+            for h in store.automation_hubs.values()
+        ],
+        "areas": [
+            {
+                "key": a.key,
+                "source": a.source,
+                "hub_key": a.hub_key,
+                "area_id": a.area_id,
+                "name": a.name,
+                "stale": a.stale,
+            }
+            for a in store.areas.values()
+        ],
+        "entities": [
+            {
+                "key": e.key,
+                "source": e.source,
+                "hub_key": e.hub_key,
+                "entity_id": e.entity_id,
+                "domain": e.domain,
+                "name": e.name,
+                "device_class": e.device_class,
+                "unit": e.unit,
+                "state": e.state,
+                "last_changed": _dt(e.last_changed),
+                "available": e.available,
+                "last_seen": _dt(e.last_seen),
+                "stale": e.stale,
+                "meta": e.meta,
+            }
+            for e in store.entities.values()
+        ],
+        "automations": [
+            {
+                "key": a.key,
+                "source": a.source,
+                "hub_key": a.hub_key,
+                "automation_id": a.automation_id,
+                "name": a.name,
+                "enabled": a.enabled,
+                "mode": a.mode,
+                "unresolved_refs": a.unresolved_refs,
+                "last_seen": _dt(a.last_seen),
+                "stale": a.stale,
+                "meta": a.meta,
+            }
+            for a in store.automations.values()
+        ],
+        "automation_edges": [
+            {
+                "kind": e.kind,
+                "src_key": e.src_key,
+                "dst_key": e.dst_key,
+                "source": e.source,
+                "observed_at": _dt(e.observed_at),
+                "stale": e.stale,
+                "meta": e.meta,
+            }
+            for e in store.automation_edges.values()
+        ],
+        "state_changes": [
+            {
+                "uid": c.uid,
+                "entity_key": c.entity_key,
+                "source": c.source,
+                "from_state": c.from_state,
+                "to_state": c.to_state,
+                "at": _dt(c.at),
+            }
+            for c in store.state_changes.values()
+        ],
+        "automation_scores": [
+            {
+                "asset_uid": s.asset_uid,
+                "score": s.score,
+                "reasons": s.reasons,
+                "computed_at": _dt(s.computed_at),
+            }
+            for s in store.automation_scores.values()
+        ],
     }
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -537,6 +634,83 @@ def load_store(path: Path) -> InMemoryStore:
         )
     for pair in payload.get("identity_possible_duplicates", []):
         store.identity_possible_duplicates.add(tuple(sorted(pair)))
+    for row in payload.get("automation_hubs", []):
+        store.automation_hubs[row["key"]] = AutomationHub(
+            key=row["key"],
+            source=row["source"],
+            instance=row.get("instance") or "",
+            url=row.get("url"),
+            name=row.get("name"),
+            last_seen=_parse_dt(row.get("last_seen")),
+            stale=bool(row.get("stale")),
+        )
+    for row in payload.get("areas", []):
+        store.areas[row["key"]] = Area(
+            key=row["key"],
+            source=row["source"],
+            hub_key=row.get("hub_key") or "",
+            area_id=row.get("area_id") or "",
+            name=row.get("name"),
+            stale=bool(row.get("stale")),
+        )
+    for row in payload.get("entities", []):
+        store.entities[row["key"]] = Entity(
+            key=row["key"],
+            source=row["source"],
+            hub_key=row.get("hub_key") or "",
+            entity_id=row.get("entity_id") or "",
+            domain=row.get("domain") or "",
+            name=row.get("name"),
+            device_class=row.get("device_class"),
+            unit=row.get("unit"),
+            state=row.get("state"),
+            last_changed=_parse_dt(row["last_changed"]) if row.get("last_changed") else None,
+            available=bool(row.get("available", True)),
+            last_seen=_parse_dt(row.get("last_seen")),
+            stale=bool(row.get("stale")),
+            meta=row.get("meta") or {},
+        )
+    for row in payload.get("automations", []):
+        store.automations[row["key"]] = Automation(
+            key=row["key"],
+            source=row["source"],
+            hub_key=row.get("hub_key") or "",
+            automation_id=row.get("automation_id") or "",
+            name=row.get("name"),
+            enabled=bool(row.get("enabled", True)),
+            mode=row.get("mode"),
+            unresolved_refs=int(row.get("unresolved_refs") or 0),
+            last_seen=_parse_dt(row.get("last_seen")),
+            stale=bool(row.get("stale")),
+            meta=row.get("meta") or {},
+        )
+    for row in payload.get("automation_edges", []):
+        edge = AutomationEdge(
+            kind=row["kind"],
+            src_key=row["src_key"],
+            dst_key=row["dst_key"],
+            source=row["source"],
+            observed_at=_parse_dt(row.get("observed_at")),
+            stale=bool(row.get("stale")),
+            meta=row.get("meta") or {},
+        )
+        store.automation_edges[edge.key] = edge
+    for row in payload.get("state_changes", []):
+        store.state_changes[row["uid"]] = StateChange(
+            uid=row["uid"],
+            entity_key=row["entity_key"],
+            source=row["source"],
+            from_state=row.get("from_state"),
+            to_state=row.get("to_state"),
+            at=_parse_dt(row.get("at")),
+        )
+    for row in payload.get("automation_scores", []):
+        store.automation_scores[row["asset_uid"]] = AutomationScore(
+            asset_uid=row["asset_uid"],
+            score=int(row["score"]),
+            reasons=list(row.get("reasons") or []),
+            computed_at=_parse_dt(row.get("computed_at")),
+        )
     store.hydrate_people_from_edges()
     store._rebuild_indexes()
     return store

@@ -1,0 +1,205 @@
+{
+  "instance": "home",
+  "url": "http://homeassistant.local:8123",
+  "observed_at": "2026-12-23T09:00:00+00:00",
+  "config": {"location_name": "Home"},
+  "areas": [
+    {"area_id": "living_room", "name": "Living Room"},
+    {"area_id": "hallway", "name": "Hallway"},
+    {"area_id": "entrance", "name": "Entrance"},
+    {"area_id": "garage", "name": "Garage"},
+    {"area_id": "garden", "name": "Garden"}
+  ],
+  "devices": [
+    {
+      "id": "dev-coord",
+      "name": "Sonoff Zigbee 3.0 Dongle",
+      "manufacturer": "ITead",
+      "model": "Sonoff Zigbee 3.0 USB Dongle Plus",
+      "connections": [["zigbee", "00:12:4b:00:25:1a:2b:3c"]],
+      "identifiers": [["zha", "00:12:4b:00:25:1a:2b:3c"]],
+      "via_device_id": null,
+      "area_id": null
+    },
+    {
+      "id": "dev-lamp",
+      "name": "Living Room Lamp",
+      "manufacturer": "Signify Netherlands B.V.",
+      "model": "Hue color lamp (LCT015)",
+      "sw_version": "1.104.2",
+      "connections": [["zigbee", "00:17:88:01:0b:2c:3d:4e"]],
+      "identifiers": [["zha", "00:17:88:01:0b:2c:3d:4e"]],
+      "via_device_id": "dev-coord",
+      "area_id": "living_room"
+    },
+    {
+      "id": "dev-motion",
+      "name": "Hallway Motion",
+      "manufacturer": "Aqara",
+      "model": "RTCGQ11LM",
+      "connections": [["zigbee", "00:15:8d:00:01:02:03:04"]],
+      "identifiers": [["zha", "00:15:8d:00:01:02:03:04"]],
+      "via_device_id": "dev-coord",
+      "area_id": "hallway"
+    },
+    {
+      "id": "dev-garden",
+      "name": "Garden Sensor",
+      "manufacturer": "Aqara",
+      "model": "WSDCGQ11LM",
+      "connections": [["zigbee", "00:15:8d:00:0a:0b:0c:0d"]],
+      "identifiers": [["zha", "00:15:8d:00:0a:0b:0c:0d"]],
+      "via_device_id": "dev-coord",
+      "area_id": "garden"
+    },
+    {
+      "id": "dev-lock",
+      "name": "Front Door Lock",
+      "manufacturer": "Schlage",
+      "model": "BE469ZP",
+      "sw_version": "7.2",
+      "identifiers": [["zwave_js", "3245146787-5"], ["zwave_js", "3245146787-5-59:25409:20548"]],
+      "area_id": "entrance"
+    },
+    {
+      "id": "dev-garage",
+      "name": "Garage Door",
+      "manufacturer": "Aeotec",
+      "model": "ZW062",
+      "identifiers": [["zwave_js", "3245146787-12"], ["zwave_js", "3245146787-12-134:3:62"]],
+      "area_id": "garage"
+    },
+    {
+      "id": "dev-camera",
+      "name": "Driveway Camera",
+      "manufacturer": "Reolink",
+      "model": "RLC-810A",
+      "serial_number": "RLC810A-00123",
+      "connections": [["mac", "EC:71:DB:12:34:56"]],
+      "configuration_url": "http://192.168.1.50",
+      "area_id": "entrance"
+    },
+    {
+      "id": "dev-phone",
+      "name": "Rahul's iPhone",
+      "manufacturer": "Apple",
+      "model": "iPhone16,1",
+      "identifiers": [["mobile_app", "abc123"]]
+    },
+    {
+      "id": "dev-thermo",
+      "name": "Hallway Thermostat",
+      "manufacturer": "ecobee",
+      "model": "ecobee3 lite",
+      "serial_number": "EB-3L-998877",
+      "sw_version": "4.8.7",
+      "identifiers": [["homekit_controller", "ecobee-998877"]],
+      "area_id": "hallway"
+    },
+    {
+      "id": "dev-sun",
+      "name": "Sun",
+      "entry_type": "service",
+      "identifiers": [["sun", "sun-entry"]]
+    },
+    {
+      "id": "dev-plug-a",
+      "name": "Matter Plug A",
+      "manufacturer": "Eve Systems",
+      "model": "Eve Energy",
+      "identifiers": [["matter", "deviceid_0000000000000ABC-0000000000000005"]]
+    },
+    {
+      "id": "dev-plug-b",
+      "name": "Matter Plug B",
+      "manufacturer": "Eve Systems",
+      "model": "Eve Energy",
+      "identifiers": [["matter", "deviceid_-0000000000000007"]]
+    }
+  ],
+  "entities": [
+    {"id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "entity_id": "light.living_room_lamp", "device_id": "dev-lamp"},
+    {"id": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", "entity_id": "binary_sensor.hallway_motion", "device_id": "dev-motion", "original_device_class": "motion"},
+    {"id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", "entity_id": "sensor.hallway_motion_battery", "device_id": "dev-motion", "original_device_class": "battery"},
+    {"id": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", "entity_id": "sensor.garden_temp", "device_id": "dev-garden", "original_device_class": "temperature"},
+    {"id": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", "entity_id": "lock.front_door_lock", "device_id": "dev-lock"},
+    {"id": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6", "entity_id": "cover.garage_door", "device_id": "dev-garage", "original_device_class": "garage"},
+    {"id": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", "entity_id": "camera.driveway", "device_id": "dev-camera"},
+    {"id": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b", "entity_id": "device_tracker.rahul_iphone", "device_id": "dev-phone"},
+    {"id": "2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c", "entity_id": "sensor.rahul_iphone_battery_level", "device_id": "dev-phone", "original_device_class": "battery"},
+    {"id": "3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d", "entity_id": "climate.hallway_thermostat", "device_id": "dev-thermo"},
+    {"id": "4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e", "entity_id": "update.hallway_thermostat_firmware", "device_id": "dev-thermo", "original_device_class": "firmware"},
+    {"id": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f", "entity_id": "sensor.sun_next_dawn", "device_id": "dev-sun"},
+    {"id": "6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a", "entity_id": "switch.plug_a", "device_id": "dev-plug-a"},
+    {"id": "7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b", "entity_id": "switch.plug_b", "device_id": "dev-plug-b"},
+    {"id": "8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c", "entity_id": "input_text.lamp_scene", "device_id": null},
+    {"id": "9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d", "entity_id": "sensor.disabled_thing", "device_id": "dev-thermo", "disabled_by": "user"}
+  ],
+  "states": [
+    {"entity_id": "light.living_room_lamp", "state": "on", "attributes": {"friendly_name": "Living Room Lamp"}, "last_changed": "2026-12-23T07:00:00+00:00"},
+    {"entity_id": "binary_sensor.hallway_motion", "state": "off", "attributes": {"friendly_name": "Hallway Motion", "device_class": "motion"}, "last_changed": "2026-12-23T08:30:00+00:00"},
+    {"entity_id": "sensor.hallway_motion_battery", "state": "87", "attributes": {"friendly_name": "Hallway Motion Battery", "unit_of_measurement": "%"}, "last_changed": "2026-12-23T06:00:00+00:00"},
+    {"entity_id": "sensor.garden_temp", "state": "unavailable", "attributes": {"friendly_name": "Garden Temperature"}, "last_changed": "2026-12-20T08:00:00+00:00"},
+    {"entity_id": "lock.front_door_lock", "state": "locked", "attributes": {"friendly_name": "Front Door Lock", "battery_level": 64}, "last_changed": "2026-12-22T23:00:05+00:00"},
+    {"entity_id": "cover.garage_door", "state": "closed", "attributes": {"friendly_name": "Garage Door"}, "last_changed": "2026-12-22T23:10:00+00:00"},
+    {"entity_id": "camera.driveway", "state": "idle", "attributes": {"friendly_name": "Driveway", "access_token": "cam-secret-token-123", "entity_picture": "/api/camera_proxy/camera.driveway?token=cam-secret-token-123"}, "last_changed": "2026-12-23T00:00:00+00:00"},
+    {"entity_id": "device_tracker.rahul_iphone", "state": "home", "attributes": {"friendly_name": "Rahul's iPhone", "latitude": 37.4219, "longitude": -122.0841, "gps_accuracy": 12}, "last_changed": "2026-12-22T18:00:00+00:00"},
+    {"entity_id": "sensor.rahul_iphone_battery_level", "state": "9", "attributes": {"friendly_name": "iPhone Battery", "unit_of_measurement": "%"}, "last_changed": "2026-12-23T08:50:00+00:00"},
+    {"entity_id": "climate.hallway_thermostat", "state": "heat", "attributes": {"friendly_name": "Hallway Thermostat"}, "last_changed": "2026-12-23T05:00:00+00:00"},
+    {"entity_id": "update.hallway_thermostat_firmware", "state": "on", "attributes": {"friendly_name": "Thermostat Firmware", "installed_version": "4.8.7", "latest_version": "4.9.0"}, "last_changed": "2026-12-21T12:00:00+00:00"},
+    {"entity_id": "sensor.sun_next_dawn", "state": "2026-12-24T06:50:00+00:00", "attributes": {"friendly_name": "Next dawn"}, "last_changed": "2026-12-23T07:00:00+00:00"},
+    {"entity_id": "switch.plug_a", "state": "on", "attributes": {"friendly_name": "Plug A"}, "last_changed": "2026-12-23T01:00:00+00:00"},
+    {"entity_id": "switch.plug_b", "state": "off", "attributes": {"friendly_name": "Plug B"}, "last_changed": "2026-12-23T01:00:00+00:00"},
+    {"entity_id": "input_text.lamp_scene", "state": "bright", "attributes": {"friendly_name": "Lamp scene"}, "last_changed": "2026-12-22T12:00:00+00:00"},
+    {"entity_id": "person.rahul", "state": "home", "attributes": {"friendly_name": "Rahul", "device_trackers": ["device_tracker.rahul_iphone"], "latitude": 37.4219, "longitude": -122.0841, "user_id": "ha-user-1"}, "last_changed": "2026-12-22T18:00:00+00:00"},
+    {"entity_id": "zone.home", "state": "1", "attributes": {"friendly_name": "Home", "latitude": 37.4219, "longitude": -122.0841, "radius": 100}, "last_changed": "2026-12-22T18:00:00+00:00"},
+    {"entity_id": "automation.lock_door_at_night", "state": "on", "attributes": {"id": "1001", "friendly_name": "Lock door at night"}, "last_changed": "2026-12-20T00:00:00+00:00"},
+    {"entity_id": "automation.lamp_on_motion", "state": "off", "attributes": {"id": "1002", "friendly_name": "Lamp on motion"}, "last_changed": "2026-12-20T00:00:00+00:00"},
+    {"entity_id": "script.close_garage", "state": "off", "attributes": {"friendly_name": "Close garage"}, "last_changed": "2026-12-20T00:00:00+00:00"}
+  ],
+  "automations": [
+    {
+      "id": "1001",
+      "alias": "Lock door at night",
+      "mode": "single",
+      "triggers": [
+        {"trigger": "time", "at": "23:00:00"},
+        {"trigger": "state", "entity_id": "binary_sensor.hallway_motion", "to": "off", "for": "00:30:00"}
+      ],
+      "conditions": [
+        {"condition": "state", "entity_id": "person.rahul", "state": "home"},
+        {"condition": "or", "conditions": [{"condition": "state", "entity_id": "cover.garage_door", "state": "closed"}]}
+      ],
+      "actions": [
+        {"action": "lock.lock", "target": {"entity_id": "lock.front_door_lock"}}
+      ]
+    },
+    {
+      "id": "1002",
+      "alias": "Lamp on motion",
+      "mode": "restart",
+      "trigger": [
+        {"platform": "device", "device_id": "dev-motion", "entity_id": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", "domain": "binary_sensor", "type": "motion"}
+      ],
+      "action": [
+        {"service": "light.turn_on", "target": {"entity_id": "{{ states('input_text.lamp_scene') }}"}},
+        {"action": "light.turn_on", "target": {"area_id": "living_room"}},
+        {
+          "choose": [
+            {
+              "conditions": [{"condition": "state", "entity_id": "input_text.lamp_scene", "state": "bright"}],
+              "sequence": [{"action": "light.turn_on", "entity_id": "light.living_room_lamp"}]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "scripts": [
+    {
+      "id": "close_garage",
+      "alias": "Close garage",
+      "sequence": [{"action": "cover.close_cover", "target": {"entity_id": "cover.garage_door"}}]
+    }
+  ]
+}

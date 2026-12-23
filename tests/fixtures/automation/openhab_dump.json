@@ -1,0 +1,126 @@
+{
+  "instance": "home",
+  "url": "http://openhab.local:8080",
+  "observed_at": "2026-12-23T09:00:00+00:00",
+  "things": [
+    {
+      "UID": "zigbee:coordinator_ember:ctrl",
+      "label": "Zigbee Coordinator",
+      "thingTypeUID": "zigbee:coordinator_ember",
+      "properties": {"zigbee_macaddress": "00124B0025AABBCC", "vendor": "Silicon Labs"},
+      "configuration": {"zigbee_networkkey": "AA BB CC DD oh-zigbee-network-key"},
+      "location": "Utility"
+    },
+    {
+      "UID": "zigbee:device:ctrl:001788010b2c3d4e",
+      "label": "Hue Lamp",
+      "thingTypeUID": "zigbee:device",
+      "bridgeUID": "zigbee:coordinator_ember:ctrl",
+      "properties": {"zigbee_macaddress": "001788010B2C3D4E", "vendor": "Signify", "modelId": "LCT015"},
+      "location": "Living Room"
+    },
+    {
+      "UID": "zwave:serial_zstick:ctrl",
+      "label": "Z-Stick Gen5",
+      "thingTypeUID": "zwave:serial_zstick",
+      "properties": {"zwave_homeid": "0xC16D02A3", "zwave_nodeid": "1", "vendor": "Aeotec", "modelId": "ZW090"},
+      "configuration": {"port": "/dev/ttyACM0", "security_networkkey": "11 22 33 oh-zwave-network-key"},
+      "location": "Utility"
+    },
+    {
+      "UID": "zwave:device:ctrl:node5",
+      "label": "Front Door Lock",
+      "thingTypeUID": "zwave:schlage_be469zp_00_000",
+      "bridgeUID": "zwave:serial_zstick:ctrl",
+      "properties": {
+        "zwave_nodeid": "5",
+        "zwave_manufacturer": "003B",
+        "zwave_devicetype": "6341",
+        "zwave_deviceid": "5044",
+        "vendor": "Schlage",
+        "modelId": "BE469ZP",
+        "zwave_version": "7.2"
+      },
+      "configuration": {"usercode_code_1": "oh-lock-pin-1234"},
+      "location": "Entrance"
+    },
+    {
+      "UID": "zwave:serial_zstick:ctrl2",
+      "label": "Old Z-Stick",
+      "thingTypeUID": "zwave:serial_zstick",
+      "properties": {},
+      "location": "Garage"
+    },
+    {
+      "UID": "zwave:device:ctrl2:node12",
+      "label": "Garage Door",
+      "thingTypeUID": "zwave:aeon_zw062_00_000",
+      "bridgeUID": "zwave:serial_zstick:ctrl2",
+      "properties": {
+        "zwave_nodeid": "12",
+        "zwave_manufacturer": "0086",
+        "zwave_devicetype": "0003",
+        "zwave_deviceid": "003E",
+        "vendor": "Aeotec",
+        "modelId": "ZW062"
+      },
+      "location": "Garage"
+    },
+    {
+      "UID": "mqtt:broker:home",
+      "label": "MQTT Broker",
+      "thingTypeUID": "mqtt:broker",
+      "configuration": {"host": "192.168.1.10", "password": "oh-mqtt-broker-password"}
+    }
+  ],
+  "items": [
+    {"name": "Front_Door_Lock", "type": "Switch", "label": "Front Door Lock", "state": "ON", "tags": ["Lock"]},
+    {"name": "Lock_Battery", "type": "Number", "label": "Lock Battery", "state": "12", "tags": ["Battery"]},
+    {"name": "Hue_Lamp", "type": "Color", "label": "Hue Lamp", "state": "0,0,100"},
+    {"name": "Garage_Door", "type": "Rollershutter", "label": "Garage Door", "state": "0", "tags": ["GarageDoor"]},
+    {"name": "Hallway_Contact", "type": "Contact", "label": "Hallway Door", "state": "CLOSED", "tags": ["Door"]},
+    {"name": "Rahul_Location", "type": "Location", "label": "Rahul Location", "state": "37.4219,-122.0841"}
+  ],
+  "links": [
+    {"itemName": "Front_Door_Lock", "channelUID": "zwave:device:ctrl:node5:lock_door"},
+    {"itemName": "Lock_Battery", "channelUID": "zwave:device:ctrl:node5:battery-level"},
+    {"itemName": "Hue_Lamp", "channelUID": "zigbee:device:ctrl:001788010b2c3d4e:001788010b2c3d4e_11_color"},
+    {"itemName": "Garage_Door", "channelUID": "zwave:device:ctrl2:node12:barrier_state"}
+  ],
+  "rules": [
+    {
+      "uid": "close_garage_night",
+      "name": "Close garage at night",
+      "status": {"status": "IDLE"},
+      "triggers": [{"type": "timer.GenericCronTrigger", "configuration": {"cronExpression": "0 0 23 * * ?"}}],
+      "conditions": [],
+      "actions": [
+        {"type": "core.ItemCommandAction", "configuration": {"itemName": "Garage_Door", "command": "DOWN"}},
+        {"type": "script.ScriptAction", "configuration": {"type": "application/javascript", "script": "var token = 'oh-script-secret';"}}
+      ]
+    },
+    {
+      "uid": "door_alert",
+      "name": "Door alert",
+      "status": {"status": "UNINITIALIZED", "statusDetail": "DISABLED"},
+      "triggers": [{"type": "core.ItemStateChangeTrigger", "configuration": {"itemName": "Hallway_Contact"}}],
+      "conditions": [{"type": "core.ItemStateCondition", "configuration": {"itemName": "Front_Door_Lock", "operator": "=", "state": "OFF"}}],
+      "actions": [{"type": "core.ItemCommandAction", "configuration": {"itemName": "Front_Door_Lock", "command": "ON"}}]
+    }
+  ],
+  "persistence": {
+    "Front_Door_Lock": [
+      {"time": 1797962400000, "state": "OFF"},
+      {"time": 1797980405000, "state": "ON"},
+      {"time": 1798011000000, "state": "ON"},
+      {"time": 1798011060000, "state": "OFF"}
+    ],
+    "Hallway_Contact": [
+      {"time": 1797973200000, "state": "OPEN"},
+      {"time": 1797974100000, "state": "CLOSED"}
+    ],
+    "Rahul_Location": [
+      {"time": 1797973200000, "state": "37.4219,-122.0841"}
+    ]
+  }
+}

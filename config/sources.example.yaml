@@ -1,6 +1,7 @@
 # Copy to sources.yaml and fill in credentials via environment variables.
 # jarvis-oss discover --config config/sources.yaml --all
 # jarvis-oss observe --config config/sources.yaml --source zeek
+# jarvis-oss automation --config config/sources.yaml --source homeassistant --history
 
 graph:
   # memory writes .jarvis/graph.json; neo4j uses docker compose Bolt
@@ -121,3 +122,42 @@ sources:
     enabled: false
     users_database_path: tests/fixtures/identity/authelia_users.yml
     configuration_path: tests/fixtures/identity/authelia_config.yml
+
+  # Fragment 4: device automation. Read-only by allowlist: no service calls,
+  # commands, events, or flow deploys ever leave JARVIS.
+  homeassistant:
+    enabled: true
+    instance: home
+    dump_path: tests/fixtures/automation/ha_dump.json
+    history_path: tests/fixtures/automation/ha_history.json
+    # person / device_tracker / zone states and GPS are never stored unless true
+    include_presence: false
+    history_window: 24          # hours, first --history run
+    history_retain: 7           # days, pruned every sync
+    history_max_per_entity: 500
+    # history_domains: [binary_sensor, lock, cover, alarm_control_panel, climate, switch, light, update]
+    # zigbee_coordinators: ["00:12:4b:00:25:1a:2b:3c"]   # auto-detected from via_device_id too
+    # Live mode: use a dedicated HA user's long-lived token. Registry reads need admin,
+    # so the read-only allowlist is enforced in code.
+    # url: ${HA_URL}
+    # token: ${HA_TOKEN}
+    # verify: true
+    # ca_file: /path/to/lan-ca.pem
+
+  openhab:
+    enabled: false
+    instance: home
+    dump_path: tests/fixtures/automation/openhab_dump.json
+    # url: ${OPENHAB_URL}
+    # token: ${OPENHAB_TOKEN}
+
+  nodered:
+    enabled: false
+    instance: home
+    # Node-RED Home Assistant nodes are mapped to this HA instance's entities
+    homeassistant_instance: home
+    flows_path: tests/fixtures/automation/nodered_flows.json
+    # url: ${NODERED_URL}
+    # token: ${NODERED_TOKEN}
+    # username: ${NODERED_USER}
+    # password: ${NODERED_PASSWORD}

@@ -10,12 +10,21 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from jarvis_oss.graph.models import (
+    NON_CONFLICT_FIELDS,
     Account,
     AppliedRecord,
+    Area,
     Assertion,
     Asset,
     AssetSource,
+    Automation,
+    AutomationChangeSet,
+    AutomationEdge,
+    AutomationHub,
+    AutomationScore,
     ChangeSet,
+    Entity,
+    StateChange,
     CommWith,
     ConflictPair,
     Directory,
@@ -95,6 +104,9 @@ class GraphStore(ABC):
     def find_assets_by_ip(self, ip: str) -> list[str]: ...
 
     @abstractmethod
+    def find_asset_by_radio_id(self, radio_id: str) -> list[str]: ...
+
+    @abstractmethod
     def get_asset_source(self, key: str) -> AssetSource | None: ...
 
     @abstractmethod
@@ -132,6 +144,14 @@ class InMemoryStore(GraphStore):
         self.identity_conflicts: dict[str, list[ConflictPair]] = defaultdict(list)
         self.identity_scores: dict[str, IdentityScore] = {}
         self.identity_possible_duplicates: set[tuple[str, str]] = set()
+        # Fragment 4: Device Automation
+        self.automation_hubs: dict[str, AutomationHub] = {}
+        self.areas: dict[str, Area] = {}
+        self.entities: dict[str, Entity] = {}
+        self.automations: dict[str, Automation] = {}
+        self.automation_edges: dict[tuple[str, str, str, str], AutomationEdge] = {}
+        self.state_changes: dict[str, StateChange] = {}
+        self.automation_scores: dict[str, AutomationScore] = {}
         self._serial_index: dict[str, str] = {}
         self._mac_index: dict[str, str] = {}
         self._tag_index: dict[str, str] = {}
@@ -202,6 +222,8 @@ class InMemoryStore(GraphStore):
                 by_field[a.field].append(a)
             pairs: list[ConflictPair] = []
             for field, items in by_field.items():
+                if field in NON_CONFLICT_FIELDS:
+                    continue
                 values = {normalize_key(i.value) or i.value for i in items}
                 if len(values) <= 1:
                     continue
@@ -437,6 +459,20 @@ class InMemoryStore(GraphStore):
 
     def find_assets_by_ip(self, ip: str) -> list[str]:
         return sorted(self._ip_index.get(ip, set()))
+
+    def find_asset_by_radio_id(self, radio_id: str) -> list[str]:
+        """Every asset holding this radio id on a live assertion. Stale holders never match."""
+        wanted = (radio_id or "").strip().lower()
+        if not wanted:
+            return []
+        found: set[str] = set()
+        for assertion in self.assertions.values():
+            if assertion.field != "radio_id" or assertion.stale:
+                continue
+            if assertion.value.strip().lower() != wanted:
+                continue
+            found.add(self.resolve_uid(assertion.asset_uid))
+        return sorted(found)
 
     def get_asset_source(self, key: str) -> AssetSource | None:
         src = self.asset_sources.get(key)
@@ -875,6 +911,74 @@ class InMemoryStore(GraphStore):
                                 )
                             )
             self.identity_conflicts[target_key] = pairs
+
+    # Fragment 4: Device Automation methods
+
+    def apply_automation(self, changeset: AutomationChangeSet) -> None:
+        for hub in changeset.hubs:
+            self.automation_hubs[hub.key] = hub
+        for area in changeset.areas:
+            self.areas[area.key] = area
+        for entity in changeset.entities:
+            self.entities[entity.key] = entity
+        for automation in changeset.automations:
+            self.automations[automation.key] = automation
+        for edge in changeset.edges:
+            self.automation_edges[edge.key] = edge
+        for change in changeset.state_changes:
+            self.state_changes[change.uid] = change
+        for uid in changeset.pruned_state_changes:
+            change = self.state_changes.pop(uid, None)
+            if change is not None:
+                self.automation_edges.pop(("CHANGED", change.entity_key, uid, change.source), None)
+        for record in changeset.applied:
+            self.applied[record.id] = record
+        for score in changeset.scores:
+            self.automation_scores[score.asset_uid] = score
+
+    def automation_edges_for(
+        self,
+        *,
+        src_key: str | None = None,
+        dst_key: str | None = None,
+        kind: str | None = None,
+        include_stale: bool = False,
+    ) -> list[AutomationEdge]:
+        out: list[AutomationEdge] = []
+        for edge in self.automation_edges.values():
+            if not include_stale and edge.stale:
+                continue
+            if kind and edge.kind != kind:
+                continue
+            if src_key and edge.src_key != src_key:
+                continue
+            if dst_key and edge.dst_key != dst_key:
+                continue
+            out.append(edge)
+        return out
+
+    def entities_for_asset(self, asset_uid: str, *, include_stale: bool = False) -> list[Entity]:
+        uid = self.resolve_uid(asset_uid)
+        out: list[Entity] = []
+        for edge in self.automation_edges_for(kind="HAS_ENTITY", include_stale=include_stale):
+            if self.resolve_uid(edge.src_key) != uid:
+                continue
+            entity = self.entities.get(edge.dst_key)
+            if entity and (include_stale or not entity.stale):
+                out.append(entity)
+        return sorted(out, key=lambda e: e.key)
+
+    def asset_for_entity(self, entity_key: str) -> str | None:
+        for edge in self.automation_edges_for(dst_key=entity_key, kind="HAS_ENTITY"):
+            return self.resolve_uid(edge.src_key)
+        return None
+
+    def state_changes_for(self, entity_key: str) -> list[StateChange]:
+        rows = [c for c in self.state_changes.values() if c.entity_key == entity_key]
+        return sorted(rows, key=lambda c: ensure_aware(c.at))
+
+    def automation_score_for(self, asset_uid: str) -> AutomationScore | None:
+        return self.automation_scores.get(self.resolve_uid(asset_uid))
 
 
 class Neo4jStore(GraphStore):
@@ -1538,6 +1642,9 @@ class Neo4jStore(GraphStore):
     def find_assets_by_ip(self, ip: str) -> list[str]:
         return self._memory.find_assets_by_ip(ip)
 
+    def find_asset_by_radio_id(self, radio_id: str) -> list[str]:
+        return self._memory.find_asset_by_radio_id(radio_id)
+
     def get_asset_source(self, key: str) -> AssetSource | None:
         return self._memory.get_asset_source(key)
 
@@ -1780,6 +1887,312 @@ class Neo4jStore(GraphStore):
             stale=edge.stale,
         )
 
+    # Fragment 4: Device Automation delegation + Neo4j persistence
+
+    _AUTOMATION_EDGE_SPECS = {
+        "HAS_ENTITY": ("Asset", "uid", "Entity", "key"),
+        "MANAGED_BY": ("Entity", "key", "AutomationHub", "key"),
+        "IN_AREA": ("Asset", "uid", "Area", "key"),
+        "IN_HUB": ("Area", "key", "AutomationHub", "key"),
+        "DEFINED_IN": ("Automation", "key", "AutomationHub", "key"),
+        "TRIGGERED_BY": ("Automation", "key", "Entity", "key"),
+        "READS": ("Automation", "key", "Entity", "key"),
+        "ACTS_ON": ("Automation", "key", "Entity", "key"),
+        "CHANGED": ("Entity", "key", "StateChange", "uid"),
+        "RUNS_ON": ("AutomationHub", "key", "Asset", "uid"),
+    }
+
+    def automation_edges_for(
+        self,
+        *,
+        src_key: str | None = None,
+        dst_key: str | None = None,
+        kind: str | None = None,
+        include_stale: bool = False,
+    ) -> list[AutomationEdge]:
+        return self._memory.automation_edges_for(
+            src_key=src_key, dst_key=dst_key, kind=kind, include_stale=include_stale
+        )
+
+    def entities_for_asset(self, asset_uid: str, *, include_stale: bool = False) -> list[Entity]:
+        return self._memory.entities_for_asset(asset_uid, include_stale=include_stale)
+
+    def asset_for_entity(self, entity_key: str) -> str | None:
+        return self._memory.asset_for_entity(entity_key)
+
+    def state_changes_for(self, entity_key: str) -> list[StateChange]:
+        return self._memory.state_changes_for(entity_key)
+
+    def automation_score_for(self, asset_uid: str) -> AutomationScore | None:
+        return self._memory.automation_score_for(asset_uid)
+
+    def apply_automation(self, changeset: AutomationChangeSet) -> None:
+        import json as _json
+
+        def _write(tx: Any) -> None:
+            for hub in changeset.hubs:
+                tx.run(
+                    """
+                    MERGE (h:AutomationHub {key: $key})
+                    SET h.source = $source, h.instance = $instance, h.url = $url,
+                        h.name = $name, h.last_seen = $last_seen, h.stale = $stale
+                    """,
+                    key=hub.key,
+                    source=hub.source,
+                    instance=hub.instance,
+                    url=hub.url,
+                    name=hub.name,
+                    last_seen=hub.last_seen.isoformat(),
+                    stale=hub.stale,
+                )
+            for area in changeset.areas:
+                tx.run(
+                    """
+                    MERGE (a:Area {key: $key})
+                    SET a.source = $source, a.hub_key = $hub_key, a.area_id = $area_id,
+                        a.name = $name, a.stale = $stale
+                    """,
+                    key=area.key,
+                    source=area.source,
+                    hub_key=area.hub_key,
+                    area_id=area.area_id,
+                    name=area.name,
+                    stale=area.stale,
+                )
+            for entity in changeset.entities:
+                tx.run(
+                    """
+                    MERGE (e:Entity {key: $key})
+                    SET e.source = $source, e.hub_key = $hub_key, e.entity_id = $entity_id,
+                        e.domain = $domain, e.name = $name, e.device_class = $device_class,
+                        e.unit = $unit, e.state = $state, e.last_changed = $last_changed,
+                        e.available = $available, e.last_seen = $last_seen, e.stale = $stale,
+                        e.meta_json = $meta_json
+                    """,
+                    key=entity.key,
+                    source=entity.source,
+                    hub_key=entity.hub_key,
+                    entity_id=entity.entity_id,
+                    domain=entity.domain,
+                    name=entity.name,
+                    device_class=entity.device_class,
+                    unit=entity.unit,
+                    state=entity.state,
+                    last_changed=entity.last_changed.isoformat() if entity.last_changed else None,
+                    available=entity.available,
+                    last_seen=entity.last_seen.isoformat(),
+                    stale=entity.stale,
+                    meta_json=_json.dumps(entity.meta, sort_keys=True),
+                )
+            for automation in changeset.automations:
+                tx.run(
+                    """
+                    MERGE (a:Automation {key: $key})
+                    SET a.source = $source, a.hub_key = $hub_key, a.automation_id = $automation_id,
+                        a.name = $name, a.enabled = $enabled, a.mode = $mode,
+                        a.unresolved_refs = $unresolved_refs, a.last_seen = $last_seen,
+                        a.stale = $stale, a.meta_json = $meta_json
+                    """,
+                    key=automation.key,
+                    source=automation.source,
+                    hub_key=automation.hub_key,
+                    automation_id=automation.automation_id,
+                    name=automation.name,
+                    enabled=automation.enabled,
+                    mode=automation.mode,
+                    unresolved_refs=automation.unresolved_refs,
+                    last_seen=automation.last_seen.isoformat(),
+                    stale=automation.stale,
+                    meta_json=_json.dumps(automation.meta, sort_keys=True),
+                )
+            for change in changeset.state_changes:
+                tx.run(
+                    """
+                    MERGE (s:StateChange {uid: $uid})
+                    SET s.entity_key = $entity_key, s.source = $source,
+                        s.from_state = $from_state, s.to_state = $to_state, s.at = $at
+                    """,
+                    uid=change.uid,
+                    entity_key=change.entity_key,
+                    source=change.source,
+                    from_state=change.from_state,
+                    to_state=change.to_state,
+                    at=change.at.isoformat(),
+                )
+            for edge in changeset.edges:
+                self._write_automation_edge(tx, edge)
+            if changeset.pruned_state_changes:
+                tx.run(
+                    "MATCH (s:StateChange) WHERE s.uid IN $uids DETACH DELETE s",
+                    uids=list(changeset.pruned_state_changes),
+                )
+            for record in changeset.applied:
+                tx.run(
+                    """
+                    MERGE (r:AppliedRecord {id: $id})
+                    SET r.source = $source, r.event_time = $event_time
+                    """,
+                    id=record.id,
+                    source=record.source,
+                    event_time=record.event_time.isoformat(),
+                )
+            for score in changeset.scores:
+                tx.run(
+                    """
+                    MATCH (a:Asset {uid: $asset_uid})
+                    MERGE (s:AutomationScore {asset_uid: $asset_uid})
+                    SET s.score = $score, s.reasons = $reasons, s.computed_at = $computed_at
+                    MERGE (a)-[:HAS_AUTOMATION_SCORE]->(s)
+                    """,
+                    asset_uid=score.asset_uid,
+                    score=score.score,
+                    reasons=score.reasons,
+                    computed_at=score.computed_at.isoformat(),
+                )
+
+        with self._driver.session() as session:
+            session.execute_write(_write)
+        self._memory.apply_automation(changeset)
+
+    def _write_automation_edge(self, tx: Any, edge: AutomationEdge) -> None:
+        import json as _json
+
+        spec = self._AUTOMATION_EDGE_SPECS.get(edge.kind)
+        if spec is None:
+            return
+        src_label, src_prop, dst_label, dst_prop = spec
+        # Automations may reference an entity on a hub that has not been synced yet.
+        dst_clause = (
+            f"MERGE (d:{dst_label} {{{dst_prop}: $dst_key}})"
+            if edge.kind in {"TRIGGERED_BY", "READS", "ACTS_ON"}
+            else f"MATCH (d:{dst_label} {{{dst_prop}: $dst_key}})"
+        )
+        tx.run(
+            f"""
+            MATCH (s:{src_label} {{{src_prop}: $src_key}})
+            {dst_clause}
+            MERGE (s)-[r:{edge.kind} {{source: $source}}]->(d)
+            SET r.observed_at = $observed_at, r.stale = $stale, r.meta_json = $meta_json
+            """,
+            src_key=edge.src_key,
+            dst_key=edge.dst_key,
+            source=edge.source,
+            observed_at=edge.observed_at.isoformat(),
+            stale=edge.stale,
+            meta_json=_json.dumps(edge.meta, sort_keys=True),
+        )
+
+    def _load_automation(self, session: Any, mem: InMemoryStore, labels: set[str], rels: set[str]) -> None:
+        import json as _json
+
+        def _meta(props: dict[str, Any]) -> dict[str, Any]:
+            raw = props.get("meta_json")
+            return _json.loads(raw) if raw else {}
+
+        if "AutomationHub" in labels:
+            for record in session.run("MATCH (h:AutomationHub) RETURN properties(h) AS props"):
+                p = dict(record["props"] or {})
+                mem.automation_hubs[p["key"]] = AutomationHub(
+                    key=p["key"],
+                    source=p.get("source") or "",
+                    instance=p.get("instance") or "",
+                    url=p.get("url"),
+                    name=p.get("name"),
+                    last_seen=_parse_dt(p.get("last_seen")),
+                    stale=bool(p.get("stale")),
+                )
+        if "Area" in labels:
+            for record in session.run("MATCH (a:Area) RETURN properties(a) AS props"):
+                p = dict(record["props"] or {})
+                mem.areas[p["key"]] = Area(
+                    key=p["key"],
+                    source=p.get("source") or "",
+                    hub_key=p.get("hub_key") or "",
+                    area_id=p.get("area_id") or "",
+                    name=p.get("name"),
+                    stale=bool(p.get("stale")),
+                )
+        if "Entity" in labels:
+            for record in session.run("MATCH (e:Entity) WHERE e.entity_id IS NOT NULL RETURN properties(e) AS props"):
+                p = dict(record["props"] or {})
+                mem.entities[p["key"]] = Entity(
+                    key=p["key"],
+                    source=p.get("source") or "",
+                    hub_key=p.get("hub_key") or "",
+                    entity_id=p.get("entity_id") or "",
+                    domain=p.get("domain") or "",
+                    name=p.get("name"),
+                    device_class=p.get("device_class"),
+                    unit=p.get("unit"),
+                    state=p.get("state"),
+                    last_changed=_parse_dt(p["last_changed"]) if p.get("last_changed") else None,
+                    available=bool(p.get("available", True)),
+                    last_seen=_parse_dt(p.get("last_seen")),
+                    stale=bool(p.get("stale")),
+                    meta=_meta(p),
+                )
+        if "Automation" in labels:
+            for record in session.run("MATCH (a:Automation) RETURN properties(a) AS props"):
+                p = dict(record["props"] or {})
+                mem.automations[p["key"]] = Automation(
+                    key=p["key"],
+                    source=p.get("source") or "",
+                    hub_key=p.get("hub_key") or "",
+                    automation_id=p.get("automation_id") or "",
+                    name=p.get("name"),
+                    enabled=bool(p.get("enabled", True)),
+                    mode=p.get("mode"),
+                    unresolved_refs=int(p.get("unresolved_refs") or 0),
+                    last_seen=_parse_dt(p.get("last_seen")),
+                    stale=bool(p.get("stale")),
+                    meta=_meta(p),
+                )
+        if "StateChange" in labels:
+            for record in session.run("MATCH (s:StateChange) RETURN properties(s) AS props"):
+                p = dict(record["props"] or {})
+                mem.state_changes[p["uid"]] = StateChange(
+                    uid=p["uid"],
+                    entity_key=p.get("entity_key") or "",
+                    source=p.get("source") or "",
+                    from_state=p.get("from_state"),
+                    to_state=p.get("to_state"),
+                    at=_parse_dt(p.get("at")),
+                )
+        for kind, (src_label, src_prop, dst_label, dst_prop) in self._AUTOMATION_EDGE_SPECS.items():
+            if kind not in rels:
+                continue
+            for record in session.run(
+                f"""
+                MATCH (s:{src_label})-[r:{kind}]->(d:{dst_label})
+                RETURN s.{src_prop} AS src_key, d.{dst_prop} AS dst_key, properties(r) AS rel
+                """
+            ):
+                rel = dict(record["rel"] or {})
+                edge = AutomationEdge(
+                    kind=kind,
+                    src_key=record["src_key"],
+                    dst_key=record["dst_key"],
+                    source=rel.get("source") or "",
+                    observed_at=_parse_dt(rel.get("observed_at")),
+                    stale=bool(rel.get("stale")),
+                    meta=_meta(rel),
+                )
+                mem.automation_edges[edge.key] = edge
+        if "HAS_AUTOMATION_SCORE" in rels:
+            for record in session.run(
+                """
+                MATCH (a:Asset)-[:HAS_AUTOMATION_SCORE]->(s:AutomationScore)
+                RETURN a.uid AS asset_uid, properties(s) AS props
+                """
+            ):
+                p = dict(record["props"] or {})
+                mem.automation_scores[record["asset_uid"]] = AutomationScore(
+                    asset_uid=record["asset_uid"],
+                    score=int(p.get("score") or 0),
+                    reasons=list(p.get("reasons") or []),
+                    computed_at=_parse_dt(p.get("computed_at")),
+                )
+
     def close_ip_conflicts(self, ip: str, holder_uid: str, at: datetime, mac: str | None = None) -> None:
         self._memory.close_ip_conflicts(ip, holder_uid, at, mac)
         self._flush_has_ip()
@@ -1997,6 +2410,7 @@ class Neo4jStore(GraphStore):
                         )
                     )
             self._load_identity(session, mem, labels, rels)
+            self._load_automation(session, mem, labels, rels)
         mem.hydrate_people_from_edges()
         mem._rebuild_indexes()
         self._memory = mem
