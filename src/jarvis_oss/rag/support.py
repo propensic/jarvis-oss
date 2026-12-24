@@ -153,16 +153,28 @@ class Claim:
         }
 
 
+JUDGE_CHECKS = ("judge_rejected", "judge_error")
+JUDGE_ON_ERROR = ("keep", "reject")
+
+
 @dataclass
 class ClaimCheck:
     claim: Claim
     status: str
     citation_valid: bool
     failed: list[str] = field(default_factory=list)
+    judge: str | None = None  # None (not judged) | passed | rejected | error
 
     @property
     def supported(self) -> bool:
         return self.status == "supported"
+
+    @property
+    def deterministic_supported(self) -> bool:
+        """Supported by the deterministic checks, whatever the judge said afterwards."""
+        if self.supported:
+            return True
+        return self.citation_valid and bool(self.failed) and all(check_name(f) in JUDGE_CHECKS for f in self.failed)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -170,6 +182,7 @@ class ClaimCheck:
             "status": self.status,
             "citation_valid": self.citation_valid,
             "failed": list(self.failed),
+            "judge": self.judge,
         }
 
 
@@ -199,11 +212,22 @@ def check_name(failure: str) -> str:
 
 
 class SupportChecker:
-    def __init__(self, pack: ContextPack, index: LinkIndex, *, now: datetime | None = None, judge: Judge | None = None) -> None:
+    def __init__(
+        self,
+        pack: ContextPack,
+        index: LinkIndex,
+        *,
+        now: datetime | None = None,
+        judge: Judge | None = None,
+        judge_on_error: str = "keep",
+    ) -> None:
+        if judge_on_error not in JUDGE_ON_ERROR:
+            raise ValueError(f"judge_on_error must be one of {', '.join(JUDGE_ON_ERROR)}")
         self.pack = pack
         self.index = index
         self.now = ensure_aware(now or (datetime.fromisoformat(pack.now) if pack.now else utcnow()))
         self.judge = judge
+        self.judge_on_error = judge_on_error
 
     # ------------------------------------------------------------------ public
 
@@ -223,13 +247,24 @@ class SupportChecker:
         else:
             failed = self._guidance(claim, items, gaps)
         failed = list(dict.fromkeys(failed))
-        if not failed and claim.kind == "fact" and self.judge is not None:
+        if failed:
+            # Deterministic verdict is final: the judge never sees, and so can never rescue, a failed claim.
+            return ClaimCheck(claim, "unsupported", True, failed)
+        judge_state = None
+        if claim.kind == "fact" and self.judge is not None:
             try:
-                if self.judge(claim, items) is False:
+                verdict = self.judge(claim, items)
+            except Exception:  # noqa: BLE001 - a broken judge is recorded, not trusted
+                judge_state = "error"
+                if self.judge_on_error == "reject":
+                    failed.append("judge_error")
+            else:
+                if verdict is False:
+                    judge_state = "rejected"
                     failed.append("judge_rejected")
-            except Exception:  # noqa: BLE001 - a broken judge never changes a verdict
-                pass
-        return ClaimCheck(claim, "unsupported" if failed else "supported", True, failed)
+                else:
+                    judge_state = "passed"
+        return ClaimCheck(claim, "unsupported" if failed else "supported", True, failed, judge_state)
 
     # ------------------------------------------------------------------ citation validity
 
@@ -672,6 +707,10 @@ class Grounding:
     status: str  # grounded | partial | fallback | template | no_answer | context_only
     rounds: int = 1
     reasons: list[str] = field(default_factory=list)
+    deterministic_supported: int = 0
+    judged: int = 0
+    judge_rejected: int = 0
+    judge_errors: int = 0
 
     @property
     def citation_validity(self) -> float | None:
@@ -681,11 +720,22 @@ class Grounding:
     def support_rate(self) -> float | None:
         return round(self.supported / self.total, 4) if self.total else None
 
+    @property
+    def support_rate_deterministic(self) -> float | None:
+        return round(self.deterministic_supported / self.total, 4) if self.total else None
+
+    @property
+    def judge_reject_rate(self) -> float | None:
+        return round(self.judge_rejected / self.judged, 4) if self.judged else None
+
     def to_json(self) -> dict[str, Any]:
         return {
             "status": self.status,
             "citation_validity": self.citation_validity,
             "support_rate": self.support_rate,
+            "support_rate_deterministic": self.support_rate_deterministic,
+            "judge_reject_rate": self.judge_reject_rate,
+            "judge_errors": self.judge_errors,
             "total_claims": self.total,
             "citation_valid_claims": self.citation_valid,
             "supported_claims": self.supported,
@@ -703,4 +753,16 @@ def grounding_of(checks: list[ClaimCheck], *, status: str | None = None, rounds:
         status = "grounded" if supported == total else "partial"
     if status == "grounded" and supported != total:
         status = "partial"
-    return Grounding(total, sum(1 for c in checks if c.citation_valid), supported, dropped, status, rounds, list(reasons))
+    return Grounding(
+        total,
+        sum(1 for c in checks if c.citation_valid),
+        supported,
+        dropped,
+        status,
+        rounds,
+        list(reasons),
+        deterministic_supported=sum(1 for c in checks if c.deterministic_supported),
+        judged=sum(1 for c in checks if c.judge in ("passed", "rejected")),
+        judge_rejected=sum(1 for c in checks if c.judge == "rejected"),
+        judge_errors=sum(1 for c in checks if c.judge == "error"),
+    )

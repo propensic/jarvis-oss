@@ -44,6 +44,8 @@ def load_sources_config(path: str | Path) -> dict[str, SourceConfig]:
     network = raw.get("network") or {}
     configs["__network__"] = SourceConfig(name="__network__", enabled=True, options=network)
     configs["__rag__"] = SourceConfig(name="__rag__", enabled=True, options=raw.get("rag") or {})
+    # enabled marks whether a models: section exists at all (absent -> Fragment 6 behavior).
+    configs["__models__"] = SourceConfig(name="__models__", enabled="models" in raw, options=raw.get("models") or {})
     return configs
 
 
@@ -60,3 +62,9 @@ def network_settings(configs: dict[str, SourceConfig]) -> dict[str, Any]:
 def rag_settings(configs: dict[str, SourceConfig]) -> dict[str, Any]:
     meta = configs.get("__rag__")
     return dict(meta.options) if meta else {}
+
+
+def models_settings(configs: dict[str, SourceConfig]) -> dict[str, Any] | None:
+    """The ``models:`` section, or None when the YAML has no such section."""
+    meta = configs.get("__models__")
+    return dict(meta.options) if meta and meta.enabled else None

@@ -8,6 +8,7 @@ Graph-centric AI operating layer fragments.
 - **Fragment 4: Device Automation** answers _what physical things are in the home, what state are they in, and what automatically controls them?_
 - **Fragment 5: Knowledge Graph** answers _if this device is stolen or this account is taken over, what people, data, backups, and automations are affected — and how do we know?_
 - **Fragment 6: RAG Layer** answers _explain it to me_ — a plain-language question becomes graph queries, and a local model explains the findings with every claim cited and checked against the evidence.
+- **Fragment 7: Local Models** answers _which model, and is it getting better?_ — per-role models on Ollama (router, answer, judge), a bench built on `rag eval`, and a LoRA training loop whose models are promoted only when they are at least as grounded as the current one.
 
 JARVIS does not replace NetBox, Open-AudIT, Nmap, Zabbix, GLPI, Snipe-IT, Zeek, Suricata, Arkime, Wazuh, Keycloak, Authentik, Zitadel, Authelia, Home Assistant, openHAB, Node-RED, Synology DSM, or restic. It consumes them. Conflicting observations are preserved — never silently reconciled. Individual sessions stay in the sensors; secrets, password hashes, and tokens are never stored. JARVIS never calls a hub service, sends a command, fires an event, or deploys a flow.
 
@@ -45,7 +46,7 @@ Zeek / Suricata / Arkime / Wazuh / Zabbix problems
               Asset tree CLI
 ```
 
-The graph is the system of record. Identity (Fragment 3) and device automation (Fragment 4) extend it; the RAG layer (Fragment 6) explains it; local model serving comes later.
+The graph is the system of record. Identity (Fragment 3) and device automation (Fragment 4) extend it; the RAG layer (Fragment 6) explains it; local models (Fragment 7) are swappable, measured components that never decide what is true.
 
 ```
 Home Assistant / openHAB / Node-RED   (read-only allowlist)
@@ -124,6 +125,13 @@ jarvis-oss ask "What happens if Rahul's MacBook is stolen?" --explain
 jarvis-oss ask "What can Rahul access?" --no-llm
 jarvis-oss rag context <asset-uid> --scenario stolen
 jarvis-oss rag eval --fixture --no-llm
+
+# Fragment 7: local models (needs the models: section and Ollama)
+jarvis-oss models status
+jarvis-oss models recommend
+jarvis-oss models bench --role answer --fixture
+jarvis-oss models train --role router --preflight-only
+jarvis-oss models cycle --role router
 
 # Live scan requires nmap on PATH:
 # brew install nmap
@@ -443,13 +451,122 @@ pipeline.add_component("jarvis", JarvisGraphRetriever(store=store))
 
 An ambiguous or unknown subject returns a single `kind: unresolved` document listing the candidates. Adapters retrieve only; claim support checking runs in `ask`.
 
+## Local models (Fragment 7)
+
+The model is one component. The graph remains the system of record and `SupportChecker` remains the gate; Fragment 7 makes the model swappable and measurable, and adds a training loop that can only ship a model that is at least as grounded as the one it replaces.
+
+```
+ask / rag eval ──► roles (router, answer, judge) ──► OllamaClient (/api/chat, budgeted)
+      │ opt-in
+      ▼
+graded traces ─┐
+graph seeds ───┴─► dataset (SFT + DPO, held out by entity) ─► MLX-LM LoRA ─► fuse ─► ollama create
+                                                                                        │
+                    registry (promote / rollback) ◄── gate (vs current) ◄── bench (rag eval)
+```
+
+Adding a `models:` section switches every role to Ollama's native API. Without it, nothing changes from Fragment 6 (`rag.llm`, OpenAI-compatible).
+
+### Roles
+
+| Role | Job | Default |
+|------|-----|---------|
+| router | turns the question into an intent when rules miss (`rules+llm`), or first (`llm+rules`) | small and fast (`qwen3:4b`) |
+| answer | writes structured claims from the context pack | quality (`qwen3:8b`) |
+| judge | optional extra entailment pass (`rag.support.judge: llm`) | another family (`gemma3:12b`) |
+
+Each role resolves in this order: CLI override (`ask --role-model answer=qwen3:14b`), then the registry (`models use` / `models promote`), then `models.roles`, then `rag.llm.model`. `models use` and `promote` write `.jarvis/models/registry.json`; your YAML is never edited. `models recommend` suggests a role map for this machine's RAM (16 GB: 4b router and 8b answer; 24 to 32 GB: 14b answer and 12b judge; 48 GB: Mistral Small 24b; 64 GB: Llama 3.3 70b at q4), and `models status` warns when a model plus its KV cache would exceed about 70% of RAM.
+
+`llm+rules` routing is enabled only after a router model passed the router gate (its routing accuracy beat the rules router by `gate.router_min_gain`). Until then `ask` uses `rules+llm` and says so.
+
+### The context window: prevent first, detect second
+
+Ollama's default context is small, and the OpenAI-compatible endpoint cannot raise `num_ctx`, so a 3000-token pack plus the system prompt can be silently cut. Comparing `prompt_eval_count` with an estimate afterwards is not proof either way: the prefix cache reports only newly evaluated tokens, and the chat template adds tokens the client never sees. So the budget is computed **before** every call:
+
+```
+required = ceil(prompt_tokens × safety_factor) + reply_tokens + margin
+num_ctx  = required rounded up to 256, capped at min(context_length from /api/show, num_ctx_max)
+```
+
+- `prompt_tokens` comes from the model's real tokenizer when one is available locally (`pip install 'jarvis-oss[tokenizers]'`; a profile `tokenizer:` path or a cached HF id), rendering its chat template; otherwise from a pessimistic ~3 characters/token estimate with the larger `heuristic_safety_factor`.
+- `num_predict` is always set to `reply_tokens`, so the reply budget is real.
+- If the prompt does not fit, the pack is rebuilt smaller through its own priority budget, so dropped items are listed under `truncated` and "all/every" claims stay blocked. A prompt that cannot fit is never sent; the template answers.
+- After the call, a reply that stopped on `num_predict` or used tokens within `margin` of `num_ctx` is treated as truncated (one retry, then the template). A low `prompt_eval_count` never counts as evidence of a fit.
+- `ask --explain` prints `context: check=tokenizer|heuristic prompt=… required=… num_ctx=…`; the same plan is in `--json`, traces, and bench results. `models.context.require_tokenizer: true` refuses a role with no tokenizer instead of estimating.
+
+### The judge can only reject
+
+`SupportChecker` is authoritative. The judge sees only claims the deterministic checks already passed, and its only possible effect is `supported → unsupported` with `judge_rejected`. A judge timeout or malformed reply is recorded as `judge_error` and the deterministic verdict stands (`models.judge.on_error: reject` rejects instead). Independence is checked on real metadata: the family comes from Ollama's `/api/show`, or for a `jarvis-*` fine-tune from the base family the registry recorded, so a Qwen fine-tune judged by Qwen is refused (`independence: different_family`, or `different_model`, or `off` with a warning). Grounding reports `support_rate_deterministic` and `judge_reject_rate` separately; the gate is driven by the deterministic numbers, and the judge can block a promotion (`gate.judge_reject_max`) but never pass one. Judge output never becomes a positive training label.
+
+### Bench
+
+Output shape (numbers are illustrative):
+
+```
+$ jarvis-oss models bench --role answer --models qwen3:8b qwen3:14b gemma3:12b
+bench role=answer questions=19 revision=412
+ 1. qwen3:14b      support=1.0 citations=1.0 fallback=0.0 repair=0.07 wording=0  p50=6.1s p95=9.8s tok/s=21.4 mem=10.2GB
+ 2. qwen3:8b       support=0.97 citations=1.0 fallback=0.07 repair=0.13 wording=1  p50=3.4s p95=5.9s tok/s=38.0 mem=6.1GB
+ 3. gemma3:12b     ...
+```
+
+- `--role answer`: grounding with the candidate writing claims (routing by rules, so only the answer model varies).
+- `--role router`: routing and linking accuracy with `--router llm-only` (the model alone, no rule fallback), next to the rules router's accuracy.
+- `--role judge`: share of adversarial claims (cited but unsupported) it rejects, and share of template claims (supported by construction) it wrongly rejects.
+
+Results are saved per role and model under `.jarvis/models/bench/` with the graph revision and dataset hash. `rag eval --router llm-only` gives the same router score from the eval command.
+
+### Training loop
+
+```bash
+jarvis-oss models dataset export --role router          # SFT JSONL + holdout questions + manifest
+jarvis-oss models train --role router --preflight-only   # MLX-LM and Ollama checks, no training
+jarvis-oss models train --role router                    # LoRA, fuse, ollama create jarvis-router:<stamp>
+jarvis-oss models bench --role router --models jarvis-router:<stamp> qwen3:4b --holdout <dataset dir>
+jarvis-oss models promote router jarvis-router:<stamp>   # only if the gate passes
+jarvis-oss models rollback router
+jarvis-oss models cycle --role router                    # all of the above; no-op when data is unchanged
+```
+
+**Data.** Router seeds come from templates over your graph's people, devices, accounts, and shares, with labels known from the template. A local teacher model (`models.train.teacher`) can add paraphrases; a paraphrase survives only if every named entity appears verbatim. Answer targets are the best fully grounded trace attempt, then a grounded teacher answer, then the template claims (the floor), and every target is re-checked by `SupportChecker`. DPO pairs (chosen = grounded, rejected = an attempt with unsupported claims, labelled by failed check) are exported for preference training; the built-in trainer runs SFT. Traces are opt-in (`models.traces.enabled`), stay in `.jarvis/models/traces` (mode 0700), and record the prompt, every attempt, every failed check, and the context plan.
+
+**Leak control.** Training and evaluation are split by subject entity (a hash of the node id) and by template (the last template of each kind is held out). Golden questions are never used for training. The manifest records the dataset hash, graph revision, counts, and what was dropped.
+
+**Preflight.** MLX-LM trainability and Ollama importability are separate requirements, checked separately, cheapest first; no training iteration runs until every blocking check passes.
+
+| Stage | Cost | MLX-LM side | Ollama side |
+|-------|------|-------------|-------------|
+| A: environment | free | Apple Silicon, `mlx_lm` installed | server and CLI reachable; disk and RAM |
+| B: metadata | a few KB | `model_type` implemented in the installed `mlx_lm`; LoRA targets exist; chat template present | architecture importable by this Ollama version; serving TEMPLATE known (from the matching library model or `train.template`) |
+| B: parity | free | the chat template used in training and the Ollama TEMPLATE use the same turn tokens | |
+| C: smoke | downloads weights | 1-iteration LoRA + fuse | `ollama create` of the fused output + one structured `/api/chat` call |
+
+Stage C is cached per (base revision, `mlx_lm` version, Ollama version); `--recheck` ignores the cache, `train.preflight: metadata` skips it with a warning. Architectures Ollama imports from safetensors out of the box are Llama, Mistral, Mixtral, Gemma, Gemma 2, and Phi-3 (Gemma 3 from Ollama 0.6); anything else, including Qwen, is trainable only after the Stage C probe passed for that exact version set. After import, one schema-valid reply on a held-out example is required before the bench; a failure marks the run `import_failed`.
+
+**Gate.** Answer: deterministic support rate and citation validity no lower, fallback rate and wording violations no higher, zero `basis_upgrade`, p95 latency within `gate.latency_slack`. Router: routing and linking accuracy no lower. Both bench results must come from the same graph revision and question set. `models prune --yes` deletes superseded `jarvis-*` models beyond `train.keep_models`.
+
+**Scheduling.** Nothing runs in the background. To retrain weekly, point launchd (or cron) at the cycle:
+
+```xml
+<!-- ~/Library/LaunchAgents/com.jarvis.models-cycle.plist -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.jarvis.models-cycle</string>
+  <key>ProgramArguments</key><array>
+    <string>/path/to/jarvis/oss/.venv/bin/jarvis-oss</string><string>models</string><string>cycle</string>
+    <string>--role</string><string>router</string><string>--config</string><string>/path/to/jarvis/oss/config/sources.yaml</string>
+  </array>
+  <key>WorkingDirectory</key><string>/path/to/jarvis/oss</string>
+  <key>StartCalendarInterval</key><dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>3</integer></dict>
+</dict></plist>
+```
+
 ## Tests
 
 ```bash
 pytest
 ```
 
-Unit tests use fixtures and an in-memory store; RAG tests mock the local model with `httpx.MockTransport`, and the framework adapter tests run only when the matching extra is installed (`pip install -e ".[dev,rag-all]"`). Cypher integration tests are parameterized over Neo4j and Memgraph and run only when each Bolt endpoint is reachable (`NEO4J_URI`, `MEMGRAPH_URI`). Tests that wipe the database — engine parity, delta vs full hydration, interrupted commits and syncs, concurrent writers — also require an explicit opt-in:
+Unit tests use fixtures and an in-memory store; RAG and model tests mock Ollama with `httpx.MockTransport` and MLX-LM / `ollama create` at the subprocess boundary, and the framework adapter tests run only when the matching extra is installed (`pip install -e ".[dev,rag-all]"`). Cypher integration tests are parameterized over Neo4j and Memgraph and run only when each Bolt endpoint is reachable (`NEO4J_URI`, `MEMGRAPH_URI`). Tests that wipe the database — engine parity, delta vs full hydration, interrupted commits and syncs, concurrent writers — also require an explicit opt-in:
 
 ```bash
 docker compose up -d && docker compose --profile memgraph up -d memgraph

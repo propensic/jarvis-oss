@@ -140,21 +140,49 @@ def validate_router_output(raw: Any, question: str) -> Intent | None:
     return Intent(kind, scenario=scenario, mentions=[m.strip() for m in mentions], routed_by="llm")
 
 
-def route(question: str, *, chat: Any = None) -> Intent:
-    """Rule router; then the LLM router when given a chat client; then ``lookup``."""
+def route_llm(question: str, chat: Any) -> Intent | None:
+    try:
+        raw = chat.chat_json(
+            [{"role": "system", "content": ROUTER_PROMPT}, {"role": "user", "content": question}],
+            ROUTER_SCHEMA,
+            name="jarvis_intent",
+        )
+    except Exception:  # noqa: BLE001 - any router failure degrades
+        return None
+    return validate_router_output(raw, question)
+
+
+def route(question: str, *, chat: Any = None, mode: str = "rules+llm") -> Intent:
+    """Route a question. Modes:
+
+    - ``rules`` / ``rules+llm``: rule router; the LLM router only when no rule matches (needs ``chat``).
+    - ``llm+rules``: the LLM routes first; the rules cross-check it. When a rule matches and disagrees on
+      kind or scenario, the rule wins and the disagreement is recorded. LLM failure falls back to rules.
+    - ``llm-only``: the LLM alone (evaluation of the model's own language understanding).
+
+    Every mode ends at ``lookup`` when nothing routes.
+    """
+    lookup = Intent("lookup", mentions=[normalize_question(question)])
+    if mode in ("llm+rules", "llm-only") and chat is not None:
+        llm = route_llm(question, chat)
+        if mode == "llm-only":
+            return llm or lookup
+        rules = route_rules(question)
+        if llm is None:
+            return rules or lookup
+        if rules is None:
+            llm.options["rules_agree"] = None
+            return llm
+        if (rules.kind, rules.scenario) != (llm.kind, llm.scenario):
+            rules.options["router_disagreement"] = llm.to_json()
+            return rules
+        llm.options["rules_agree"] = True
+        return llm
     intent = route_rules(question)
     if intent is not None:
         return intent
-    if chat is not None:
-        try:
-            raw = chat.chat_json(
-                [{"role": "system", "content": ROUTER_PROMPT}, {"role": "user", "content": question}],
-                ROUTER_SCHEMA,
-                name="jarvis_intent",
-            )
-        except Exception:  # noqa: BLE001 - any router failure degrades to lookup
-            raw = None
-        intent = validate_router_output(raw, question)
+    if chat is not None and mode != "rules":
+        intent = route_llm(question, chat)
         if intent is not None:
             return intent
-    return Intent("lookup", mentions=[normalize_question(question)])
+    return lookup

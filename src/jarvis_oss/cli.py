@@ -10,7 +10,7 @@ from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
 
-from jarvis_oss.config import graph_settings, load_sources_config, network_settings, rag_settings
+from jarvis_oss.config import graph_settings, load_sources_config, models_settings, network_settings, rag_settings
 from jarvis_oss.graph.attribute import DEFAULT_HOME_CIDRS, NetworkConfig
 from jarvis_oss.graph.automation_merge import (
     DEFAULT_HISTORY_MAX_PER_ENTITY,
@@ -38,8 +38,14 @@ from jarvis_oss.graph.store import (
     Neo4jStore,
     working_memory,
 )
+from jarvis_oss.models.cli import add_models_parser
+from jarvis_oss.models.config import ROLES, ModelsConfig
+from jarvis_oss.models.context import TokenizerRequiredError
+from jarvis_oss.models.registry import Registry
+from jarvis_oss.models.roles import IndependenceError, build_role_clients
+from jarvis_oss.models.traces import TraceWriter
 from jarvis_oss.rag.ask import ask, candidates_text
-from jarvis_oss.rag.config import RagConfig
+from jarvis_oss.rag.config import ROUTER_MODES, RagConfig
 from jarvis_oss.rag.context import build_pack
 from jarvis_oss.rag.documents import export_rows
 from jarvis_oss.rag.eval import load_yaml, run_eval
@@ -1184,16 +1190,40 @@ def _rag_config(configs: dict) -> RagConfig:
     return RagConfig.from_dict(rag_settings(configs) if configs else {})
 
 
+def _models_config(configs: dict) -> ModelsConfig:
+    return ModelsConfig.from_dict(models_settings(configs) if configs else None)
+
+
+def _role_models(values: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for value in values or []:
+        role, sep, model = value.partition("=")
+        if not sep or role not in ROLES or not model:
+            raise ValueError(f"--role-model expects role=model with role in {', '.join(ROLES)}; got {value!r}")
+        out[role] = model
+    return out
+
+
 def _print_explain(answer) -> None:
     g = answer.grounding
     if g is not None:
         print("")
         print(
             f"grounding: {g.status}  claims={g.total}  citation_valid={g.citation_valid}  supported={g.supported}  "
-            f"rounds={g.rounds}  model={answer.model or '-'}  revision={answer.revision}"
+            f"deterministic_supported={g.deterministic_supported}  rounds={g.rounds}  model={answer.model or '-'}  revision={answer.revision}"
         )
+        if g.judged or g.judge_errors:
+            print(f"  judge: judged={g.judged} rejected={g.judge_rejected} errors={g.judge_errors} (can only reject; never rescues)")
         for reason in g.reasons:
             print(f"  repair reason: {reason}")
+    if answer.models:
+        print("models: " + "  ".join(f"{role}={model}" for role, model in answer.models.items() if model))
+    if answer.context:
+        c = answer.context
+        print(
+            f"context: check={c.get('context_check')} prompt={c.get('prompt_tokens')} x{c.get('safety_factor')} "
+            f"+ reply {c.get('reply_tokens')} + margin {c.get('margin')} = {c.get('required')}  num_ctx={c.get('num_ctx')} cap={c.get('cap')}"
+        )
     for note in answer.notes:
         print(f"  note: {note}")
     for i, attempt in enumerate(answer.attempts, 1):
@@ -1210,13 +1240,19 @@ def _print_check(check) -> None:
     cites = ",".join(check.claim.cites) or "-"
     validity = "valid" if check.citation_valid else "INVALID"
     failed = f"  failed: {', '.join(check.failed)}" if check.failed else ""
-    print(f"  [{check.status}] cites={cites} ({validity}) {check.claim.text}{failed}")
+    judge = f"  judge: {check.judge}" if check.judge else ""
+    print(f"  [{check.status}] cites={cites} ({validity}) {check.claim.text}{failed}{judge}")
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
     configs, _, store = _open(args)
     try:
         cfg = _rag_config(configs)
+        models_cfg = _models_config(configs)
+        role_models = _role_models(args.role_model)
+        if role_models and not models_cfg.enabled:
+            raise ValueError("--role-model needs a models: section in the config (Ollama roles)")
+        tracer = TraceWriter(models_cfg.traces_path) if models_cfg.enabled and models_cfg.traces.enabled else None
         answer = ask(
             args.question,
             store,
@@ -1227,8 +1263,12 @@ def cmd_ask(args: argparse.Namespace) -> int:
             bases=args.basis or None,
             model=args.model,
             engine_prefer="memory" if args.engine == "memory" else None,
+            models_cfg=models_cfg,
+            registry=Registry(models_cfg.registry_path) if models_cfg.enabled else None,
+            role_models=role_models,
+            tracer=tracer,
         )
-    except (LocalOnlyError, LLMError, ValueError) as exc:
+    except (LocalOnlyError, LLMError, IndependenceError, TokenizerRequiredError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     finally:
@@ -1246,7 +1286,7 @@ def cmd_rag(args: argparse.Namespace) -> int:
     configs, _, store = _open(args)
     try:
         return _RAG_ACTIONS[args.action](args, configs, store)
-    except (LocalOnlyError, LLMError, ValueError) as exc:
+    except (LocalOnlyError, LLMError, IndependenceError, TokenizerRequiredError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     finally:
@@ -1291,12 +1331,26 @@ def _rag_eval(args, configs, store) -> int:
         engine = engine_for(store, prefer="memory" if args.engine == "memory" else None)
     questions = load_yaml(questions_path)
     adversarial = load_yaml(adversarial_path) if adversarial_path.exists() else []
-    chat = None if args.no_llm else ChatClient.from_settings(cfg.llm, model=args.model)
+    mode = args.router
+    models_cfg = _models_config(configs)
+    need_chat = not args.no_llm or mode != "rules"
+    chat = roles = None
+    if need_chat and models_cfg.enabled:
+        roles = build_role_clients(
+            models_cfg, cfg, registry=Registry(models_cfg.registry_path),
+            overrides={"answer": args.model} if args.model else None,
+            need_router=mode != "rules", need_judge=cfg.support.judge == "llm" and not args.no_llm,
+        )
+    elif need_chat:
+        chat = ChatClient.from_settings(cfg.llm, model=args.model)
     try:
-        report = run_eval(engine, questions, adversarial, cfg=cfg, chat=chat, no_llm=args.no_llm, now=now)
+        report = run_eval(engine, questions, adversarial, cfg=cfg, chat=chat, roles=roles, no_llm=args.no_llm, now=now,
+                          router_mode=mode, on_error=models_cfg.judge.on_error)
     finally:
         if chat is not None:
             chat.close()
+        if roles is not None:
+            roles.close()
     if args.json:
         print(json.dumps(report, indent=2, default=str))
         return 0
@@ -1313,14 +1367,21 @@ def _rag_eval(args, configs, store) -> int:
     print("")
     for key in (
         "questions",
+        "models",
+        "router_mode",
         "routing_accuracy",
         "linking_accuracy",
         "answers",
         "citation_validity",
         "support_rate",
+        "support_rate_deterministic",
+        "judge_reject_rate",
         "unsupported_by_check",
         "wording_violations",
         "fallback_rate",
+        "repair_rate",
+        "latency_p50_s",
+        "latency_p95_s",
     ):
         print(f"{key}: {report[key]}")
     print(f"adversarial caught: {report['adversarial_caught']}/{report['adversarial_cases']}")
@@ -1475,7 +1536,8 @@ def main(argv: list[str] | None = None) -> int:
     ask_cmd.add_argument("--context-only", action="store_true", help="print the context pack the model would see")
     ask_cmd.add_argument("--json", action="store_true", help="answer, claims, support checks, and context pack")
     ask_cmd.add_argument("--explain", action="store_true", help="show each claim with citations, support status, failed checks")
-    ask_cmd.add_argument("--model", help="override rag.llm.model")
+    ask_cmd.add_argument("--model", help="override rag.llm.model (the answer model)")
+    ask_cmd.add_argument("--role-model", action="append", metavar="ROLE=MODEL", help="override one role's model (router, answer, judge); repeatable")
     ask_cmd.add_argument("--basis", choices=BASES, action="append", help="only use these evidence classes")
     ask_cmd.add_argument("--include-stale", action="store_true", help="follow stale edges (never verified)")
     ask_cmd.add_argument("--engine", choices=("auto", "memory"), default="auto", help=engine_help)
@@ -1497,7 +1559,10 @@ def main(argv: list[str] | None = None) -> int:
     eval_cmd.add_argument("--model", help="override rag.llm.model")
     eval_cmd.add_argument("--engine", choices=("auto", "memory"), default="auto", help=engine_help)
     eval_cmd.add_argument("--json", action="store_true")
+    eval_cmd.add_argument("--router", choices=ROUTER_MODES, default="rules", help="how routing accuracy is measured; llm-only scores the router model alone")
     rag_cmd.set_defaults(func=cmd_rag)
+
+    add_models_parser(sub, shared, open_fn=_open, fixture_dir=FIXTURE_DIR, engine_help=engine_help)
 
     args = parser.parse_args(argv)
     if not getattr(args, "config", None):

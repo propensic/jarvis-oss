@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jarvis-oss"
 version = "0.1.0"
-description = "JARVIS open-source fragments: asset discovery, network visibility, identity graph, device automation, knowledge graph impact analysis, and a grounded RAG layer"
+description = "JARVIS open-source fragments: asset discovery, network visibility, identity graph, device automation, knowledge graph impact analysis, a grounded RAG layer, and gated local models"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -19,6 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0",
+  "jinja2>=3.1",
 ]
 llamaindex = ["llama-index-core>=0.12"]
 haystack = ["haystack-ai>=2.8"]
@@ -27,6 +28,12 @@ rag-all = [
   "llama-index-core>=0.12",
   "haystack-ai>=2.8",
   "langchain-core>=0.3",
+]
+tokenizers = ["tokenizers>=0.20", "jinja2>=3.1"]
+train = [
+  "mlx-lm>=0.21; sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "tokenizers>=0.20",
+  "jinja2>=3.1",
 ]
 
 [project.scripts]

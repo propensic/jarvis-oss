@@ -7,7 +7,9 @@ from typing import Any
 
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_MODEL = "qwen3:8b"
-ROUTERS = ("rules", "rules+llm")
+ROUTERS = ("rules", "rules+llm", "llm+rules")
+# llm-only is an evaluation mode (``rag eval --router llm-only``, ``models bench``), not a config value.
+ROUTER_MODES = (*ROUTERS, "llm-only")
 JUDGES = ("off", "llm")
 
 
