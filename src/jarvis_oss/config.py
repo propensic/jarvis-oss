@@ -43,6 +43,7 @@ def load_sources_config(path: str | Path) -> dict[str, SourceConfig]:
     configs["__graph__"] = SourceConfig(name="__graph__", enabled=True, options=graph)
     network = raw.get("network") or {}
     configs["__network__"] = SourceConfig(name="__network__", enabled=True, options=network)
+    configs["__rag__"] = SourceConfig(name="__rag__", enabled=True, options=raw.get("rag") or {})
     return configs
 
 
@@ -53,4 +54,9 @@ def graph_settings(configs: dict[str, SourceConfig]) -> dict[str, Any]:
 
 def network_settings(configs: dict[str, SourceConfig]) -> dict[str, Any]:
     meta = configs.get("__network__")
+    return dict(meta.options) if meta else {}
+
+
+def rag_settings(configs: dict[str, SourceConfig]) -> dict[str, Any]:
+    meta = configs.get("__rag__")
     return dict(meta.options) if meta else {}

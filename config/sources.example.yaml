@@ -31,6 +31,21 @@ network:
   ledger_retain: 7     # days
   signal_open_ttl: 7   # days
 
+# jarvis-oss ask "What happens if Rahul's laptop is stolen?"
+rag:
+  llm:
+    base_url: http://localhost:11434/v1   # any OpenAI-compatible endpoint (Ollama, vLLM, LM Studio)
+    model: qwen3:8b
+    api_key: ${JARVIS_LLM_API_KEY}        # optional; Ollama ignores it
+    timeout: 120                          # seconds
+    allow_remote: false                   # refuse non-local/non-private endpoints; graph context stays home
+  max_context_tokens: 3000                # context pack budget; truncated items stay listed as dropped
+  router: rules                           # rules | rules+llm (LLM JSON router after the rule router misses)
+  backup_fresh_days: 7
+  support:
+    judge: "off"                          # off | llm (an extra entailment pass that can only reject)
+    max_drop_ratio: 0.2                   # above this share of unsupported claims, repair once, then fall back
+
 sources:
   nmap:
     enabled: true

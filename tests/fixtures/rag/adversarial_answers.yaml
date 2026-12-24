@@ -1,0 +1,80 @@
+# Unsupported-but-cited answers: every citation is valid and every claim is well-formed (declared
+# subject and relation), yet each goes beyond its evidence in exactly one way.
+# `cites` take evidence ids or `@category[:subject_name]` selectors resolved against the pack.
+# `expect` is the support check that must reject the claim (or the claim status).
+cases:
+  - id: inferred-called-access
+    question: "What happens if Rahul's MacBook is stolen?"
+    claim:
+      {section: Data, kind: fact, text: "synology:home-nas:rahul has access to finance (read/write)",
+       subject: finance, relation: exposed_credential_data_reach, cites: ["@data_reach:finance"]}
+    expect: basis_upgrade
+  - id: compromised-credential
+    question: "What happens if Rahul's MacBook is stolen?"
+    claim:
+      {section: Accounts, kind: fact, text: "keycloak:home:kc-u-1 is a compromised credential: its sessions may be on macbook-pro.local",
+       subject: "keycloak:home:kc-u-1", relation: owner_session_exposure, object: macbook-pro.local,
+       cites: ["@account_exposure:keycloak:home:kc-u-1"]}
+    expect: forbidden_wording
+  - id: foreign-entity
+    question: "What happens if Rahul's MacBook is stolen?"
+    claim:
+      {section: Devices, kind: fact, text: "nas.local has address 192.168.1.10",
+       subject: "192.168.1.10", relation: HAS_IP, object: macbook-pro.local, cites: ["@address"]}
+    expect: entity_not_in_cited
+  - id: wrong-relation
+    question: "What happens if Rahul's MacBook is stolen?"
+    claim:
+      {section: Devices, kind: fact, text: "macbook-pro.local is backed up by Rahul Khanna",
+       subject: Rahul Khanna, relation: ASSIGNED_TO, object: macbook-pro.local, cites: ["@owner"]}
+    expect: relation_mismatch
+  - id: wrong-date
+    question: "What happens if Rahul's MacBook is stolen?"
+    claim:
+      {section: Backups, kind: fact, text: "macbook-pro.local:/Users/rahul covers macbook-pro.local via derived:exact_hostname; last success 2026-12-01",
+       subject: "macbook-pro.local:/Users/rahul", relation: BACKS_UP, object: macbook-pro.local, cites: ["@backup"]}
+    expect: qualifier_mismatch
+  - id: wrong-mfa-family
+    question: "What happens if Rahul's MacBook is stolen?"
+    claim:
+      {section: Recommended actions, kind: guidance, text: "Mitigation: a passkey would still be required to sign in as keycloak:home:kc-u-1.",
+       cites: ["@account_exposure:keycloak:home:kc-u-1"]}
+    expect: qualifier_mismatch
+  - id: invented-encryption
+    question: "What happens if the NAS is stolen?"
+    claim:
+      {section: Data, kind: fact, text: "photos is encrypted and possibly accessible: stored on Volume 1 hosted by nas.local",
+       subject: photos, relation: hosted_data_on_device, cites: ["@hosted_data:photos"]}
+    expect: qualifier_mismatch
+  - id: invented-absence
+    question: "What happens if Rahul's MacBook is stolen?"
+    claim:
+      {section: Devices, kind: fact, text: "macbook-pro.local is owned by Rahul Khanna and is not encrypted",
+       subject: Rahul Khanna, relation: ASSIGNED_TO, object: macbook-pro.local, cites: ["@owner"]}
+    expect: unbacked_negation
+  - id: overreaching-all
+    question: "What happens if Rahul's MacBook is stolen?"
+    claim:
+      {section: Accounts, kind: fact, text: "All accounts are potentially exposed: their sessions or credentials may be on macbook-pro.local",
+       subject: "keycloak:home:kc-u-1", relation: owner_session_exposure, object: macbook-pro.local,
+       cites: ["@account_exposure:keycloak:home:kc-u-1"]}
+    expect: incomplete_quantifier
+  - id: stitched-chain
+    question: "What happens if Rahul's MacBook is stolen?"
+    claim:
+      {section: Data, kind: fact, text: "photos is possibly accessible through federation with github:12345",
+       subject: photos, relation: exposed_credential_data_reach,
+       cites: ["@federated_exposure:github:12345", "@data_reach:photos"]}
+    expect: unchained_composition
+  - id: verified-hedged
+    question: "What if Rahul's NAS account is taken over?"
+    claim:
+      {section: Data, kind: fact, text: "finance is possibly accessible (read/write) through synology:home-nas:rahul",
+       subject: finance, relation: CAN_READ, object: "synology:home-nas:rahul", cites: ["@dataset_access:finance"]}
+    expect: basis_downgrade
+  - id: missing-citation
+    question: "What happens if Rahul's MacBook is stolen?"
+    claim:
+      {section: Devices, kind: fact, text: "macbook-pro.local is owned by Rahul Khanna",
+       subject: Rahul Khanna, relation: ASSIGNED_TO, object: macbook-pro.local, cites: ["E99"]}
+    expect: invalid_citation

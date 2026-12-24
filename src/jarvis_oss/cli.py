@@ -10,7 +10,7 @@ from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
 
-from jarvis_oss.config import graph_settings, load_sources_config, network_settings
+from jarvis_oss.config import graph_settings, load_sources_config, network_settings, rag_settings
 from jarvis_oss.graph.attribute import DEFAULT_HOME_CIDRS, NetworkConfig
 from jarvis_oss.graph.automation_merge import (
     DEFAULT_HISTORY_MAX_PER_ENTITY,
@@ -28,7 +28,7 @@ from jarvis_oss.graph.models import DEFAULT_HISTORY_DOMAINS, Assertion, IngestCh
 from jarvis_oss.graph.ontology import DOMAINS, NODES, TRAVERSABLE
 from jarvis_oss.graph.persist import FileGraphStore, dump_store, graph_lock, read_revision
 from jarvis_oss.graph.projection import hydrate, project
-from jarvis_oss.graph.query import engine_for, public_props
+from jarvis_oss.graph.query import engine_for
 from jarvis_oss.graph.sync import cache_path, read_cache
 from jarvis_oss.graph.store import (
     CypherStore,
@@ -38,6 +38,13 @@ from jarvis_oss.graph.store import (
     Neo4jStore,
     working_memory,
 )
+from jarvis_oss.rag.ask import ask, candidates_text
+from jarvis_oss.rag.config import RagConfig
+from jarvis_oss.rag.context import build_pack
+from jarvis_oss.rag.documents import export_rows
+from jarvis_oss.rag.eval import load_yaml, run_eval
+from jarvis_oss.rag.llm import ChatClient, LLMError, LocalOnlyError
+from jarvis_oss.rag.retrieve import retrieve_key
 from jarvis_oss.sources.registry import (
     automation_registry,
     build_automation_source,
@@ -1118,21 +1125,7 @@ def _graph_export(args, graph, store) -> int:
     proj = store.projection if isinstance(store, CypherStore) else project(working_memory(store))
     out = open(args.out, "w", encoding="utf-8") if args.out else sys.stdout
     try:
-        for nid in sorted(proj.nodes):
-            label, key = nid.split("|", 1)
-            spec = NODES[label]
-            if spec.internal:
-                continue
-            row = {"type": "node", "id": nid, "label": label, "domain": spec.domain, "key": key,
-                   "props": public_props(label, proj.nodes[nid])}
-            out.write(json.dumps(row, default=str) + "\n")
-        for ident in sorted(proj.rels):
-            props = proj.rels[ident]
-            if props["_type"] not in TRAVERSABLE:
-                continue
-            row = {"type": "edge", "kind": props["_type"], "src": props["_src"], "dst": props["_dst"],
-                   "source": props.get("source"), "observed_at": props.get("observed_at"),
-                   "stale": bool(props.get("stale", False)), "evidence": props.get("evidence")}
+        for row in export_rows(proj):
             out.write(json.dumps(row, default=str) + "\n")
     finally:
         if args.out:
@@ -1184,6 +1177,159 @@ _GRAPH_ACTIONS = {
     "verify": _graph_verify,
     "export": _graph_export,
     "migrate": _graph_migrate,
+}
+
+
+def _rag_config(configs: dict) -> RagConfig:
+    return RagConfig.from_dict(rag_settings(configs) if configs else {})
+
+
+def _print_explain(answer) -> None:
+    g = answer.grounding
+    if g is not None:
+        print("")
+        print(
+            f"grounding: {g.status}  claims={g.total}  citation_valid={g.citation_valid}  supported={g.supported}  "
+            f"rounds={g.rounds}  model={answer.model or '-'}  revision={answer.revision}"
+        )
+        for reason in g.reasons:
+            print(f"  repair reason: {reason}")
+    for note in answer.notes:
+        print(f"  note: {note}")
+    for i, attempt in enumerate(answer.attempts, 1):
+        print(f"model round {i}:")
+        for check in attempt:
+            _print_check(check)
+    if answer.claims and (answer.model == "template" or not answer.attempts):
+        print("rendered claims:")
+        for check in answer.claims:
+            _print_check(check)
+
+
+def _print_check(check) -> None:
+    cites = ",".join(check.claim.cites) or "-"
+    validity = "valid" if check.citation_valid else "INVALID"
+    failed = f"  failed: {', '.join(check.failed)}" if check.failed else ""
+    print(f"  [{check.status}] cites={cites} ({validity}) {check.claim.text}{failed}")
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
+    configs, _, store = _open(args)
+    try:
+        cfg = _rag_config(configs)
+        answer = ask(
+            args.question,
+            store,
+            cfg=cfg,
+            no_llm=args.no_llm,
+            context_only=args.context_only,
+            include_stale=args.include_stale,
+            bases=args.basis or None,
+            model=args.model,
+            engine_prefer="memory" if args.engine == "memory" else None,
+        )
+    except (LocalOnlyError, LLMError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(answer.to_json(), indent=2, default=str))
+    else:
+        print(answer.text)
+        if args.explain:
+            _print_explain(answer)
+    return 0 if answer.status in ("answered", "context_only") else 1
+
+
+def cmd_rag(args: argparse.Namespace) -> int:
+    configs, _, store = _open(args)
+    try:
+        return _RAG_ACTIONS[args.action](args, configs, store)
+    except (LocalOnlyError, LLMError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+
+
+def _rag_context(args, configs, store) -> int:
+    cfg = _rag_config(configs)
+    engine = engine_for(store, prefer="memory" if args.engine == "memory" else None)
+    fresh = timedelta(days=cfg.backup_fresh_days)
+    retrieval = retrieve_key(engine, args.key, scenario=args.scenario, include_stale=args.include_stale, backup_fresh=fresh)
+    if retrieval.status != "ok":
+        print(candidates_text(retrieval), file=sys.stderr)
+        return 1
+    pack = build_pack(retrieval, engine, question=args.key, backup_fresh=fresh, max_tokens=cfg.max_context_tokens)
+    print(json.dumps(pack.to_json(), indent=2, default=str) if args.json else pack.to_prompt())
+    return 0
+
+
+FIXTURE_DIR = Path(__file__).resolve().parents[2] / "tests"
+
+
+def _rag_eval(args, configs, store) -> int:
+    cfg = _rag_config(configs)
+    questions_path = Path(args.questions) if args.questions else FIXTURE_DIR / "fixtures" / "rag" / "questions.yaml"
+    adversarial_path = Path(args.adversarial) if args.adversarial else FIXTURE_DIR / "fixtures" / "rag" / "adversarial_answers.yaml"
+    if not questions_path.exists():
+        print(f"golden set not found: {questions_path} (pass --questions)", file=sys.stderr)
+        return 2
+    now = None
+    if args.fixture:
+        sys.path.insert(0, str(FIXTURE_DIR))
+        try:
+            from graph_fixtures import NOW, build_home
+        except ImportError:
+            print(f"--fixture needs a source checkout with {FIXTURE_DIR}/graph_fixtures.py", file=sys.stderr)
+            return 2
+        fixture_store = InMemoryStore()
+        build_home(fixture_store)
+        engine, now = engine_for(fixture_store), NOW
+    else:
+        engine = engine_for(store, prefer="memory" if args.engine == "memory" else None)
+    questions = load_yaml(questions_path)
+    adversarial = load_yaml(adversarial_path) if adversarial_path.exists() else []
+    chat = None if args.no_llm else ChatClient.from_settings(cfg.llm, model=args.model)
+    try:
+        report = run_eval(engine, questions, adversarial, cfg=cfg, chat=chat, no_llm=args.no_llm, now=now)
+    finally:
+        if chat is not None:
+            chat.close()
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+        return 0
+    for row in report["rows"]:
+        g = row.get("grounding") or {}
+        mark = "ok" if row["routing_ok"] and row["linking_ok"] else "MISS"
+        print(
+            f"{mark:4} {row['id']}: {row['status']}  support={g.get('support_rate', '-')}  "
+            f"citations={g.get('citation_validity', '-')}  grounding={g.get('status', '-')}"
+        )
+    for row in report["adversarial"]:
+        mark = "caught" if row.get("caught") else "MISSED"
+        print(f"{mark:6} {row['id']}: expected {row.get('expected')} got {row.get('status')} {row.get('failed', row.get('error'))}")
+    print("")
+    for key in (
+        "questions",
+        "routing_accuracy",
+        "linking_accuracy",
+        "answers",
+        "citation_validity",
+        "support_rate",
+        "unsupported_by_check",
+        "wording_violations",
+        "fallback_rate",
+    ):
+        print(f"{key}: {report[key]}")
+    print(f"adversarial caught: {report['adversarial_caught']}/{report['adversarial_cases']}")
+    return 0
+
+
+_RAG_ACTIONS = {
+    "context": _rag_context,
+    "eval": _rag_eval,
 }
 
 
@@ -1322,6 +1468,36 @@ def main(argv: list[str] | None = None) -> int:
     migrate_cmd.add_argument("--path", help="target graph.json for --to memory")
     migrate_cmd.add_argument("--force", action="store_true", help="replace a non-empty target")
     graph_cmd.set_defaults(func=cmd_graph)
+
+    ask_cmd = sub.add_parser("ask", parents=[shared], help="answer a question from the graph with cited, checked claims")
+    ask_cmd.add_argument("question")
+    ask_cmd.add_argument("--no-llm", action="store_true", help="template answer from the evidence; no model call")
+    ask_cmd.add_argument("--context-only", action="store_true", help="print the context pack the model would see")
+    ask_cmd.add_argument("--json", action="store_true", help="answer, claims, support checks, and context pack")
+    ask_cmd.add_argument("--explain", action="store_true", help="show each claim with citations, support status, failed checks")
+    ask_cmd.add_argument("--model", help="override rag.llm.model")
+    ask_cmd.add_argument("--basis", choices=BASES, action="append", help="only use these evidence classes")
+    ask_cmd.add_argument("--include-stale", action="store_true", help="follow stale edges (never verified)")
+    ask_cmd.add_argument("--engine", choices=("auto", "memory"), default="auto", help=engine_help)
+    ask_cmd.set_defaults(func=cmd_ask)
+
+    rag_cmd = sub.add_parser("rag", parents=[shared], help="RAG context packs and grounding evaluation")
+    rag_sub = rag_cmd.add_subparsers(dest="action", required=True)
+    context_cmd = rag_sub.add_parser("context", parents=[shared], help="context pack for a known key (no routing)")
+    context_cmd.add_argument("key")
+    context_cmd.add_argument("--scenario", choices=SCENARIOS, help="impact scenario; default: a person's footprint, otherwise the neighborhood")
+    context_cmd.add_argument("--include-stale", action="store_true")
+    context_cmd.add_argument("--engine", choices=("auto", "memory"), default="auto", help=engine_help)
+    context_cmd.add_argument("--json", action="store_true")
+    eval_cmd = rag_sub.add_parser("eval", parents=[shared], help="routing, linking, citation validity, and claim support")
+    eval_cmd.add_argument("--no-llm", action="store_true", help="score the template answerer instead of the model")
+    eval_cmd.add_argument("--questions", help="golden set YAML (default tests/fixtures/rag/questions.yaml)")
+    eval_cmd.add_argument("--adversarial", help="adversarial answers YAML (default tests/fixtures/rag/adversarial_answers.yaml)")
+    eval_cmd.add_argument("--fixture", action="store_true", help="evaluate against the test fixture home, not your graph")
+    eval_cmd.add_argument("--model", help="override rag.llm.model")
+    eval_cmd.add_argument("--engine", choices=("auto", "memory"), default="auto", help=engine_help)
+    eval_cmd.add_argument("--json", action="store_true")
+    rag_cmd.set_defaults(func=cmd_rag)
 
     args = parser.parse_args(argv)
     if not getattr(args, "config", None):

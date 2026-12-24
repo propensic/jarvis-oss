@@ -7,6 +7,7 @@ Graph-centric AI operating layer fragments.
 - **Fragment 3: Identity Graph** answers _who can act, through which accounts and apps?_
 - **Fragment 4: Device Automation** answers _what physical things are in the home, what state are they in, and what automatically controls them?_
 - **Fragment 5: Knowledge Graph** answers _if this device is stolen or this account is taken over, what people, data, backups, and automations are affected — and how do we know?_
+- **Fragment 6: RAG Layer** answers _explain it to me_ — a plain-language question becomes graph queries, and a local model explains the findings with every claim cited and checked against the evidence.
 
 JARVIS does not replace NetBox, Open-AudIT, Nmap, Zabbix, GLPI, Snipe-IT, Zeek, Suricata, Arkime, Wazuh, Keycloak, Authentik, Zitadel, Authelia, Home Assistant, openHAB, Node-RED, Synology DSM, or restic. It consumes them. Conflicting observations are preserved — never silently reconciled. Individual sessions stay in the sensors; secrets, password hashes, and tokens are never stored. JARVIS never calls a hub service, sends a command, fires an event, or deploys a flow.
 
@@ -44,7 +45,7 @@ Zeek / Suricata / Arkime / Wazuh / Zabbix problems
               Asset tree CLI
 ```
 
-The graph is the system of record. Identity (Fragment 3) and device automation (Fragment 4) extend it; RAG and local models come later.
+The graph is the system of record. Identity (Fragment 3) and device automation (Fragment 4) extend it; the RAG layer (Fragment 6) explains it; local model serving comes later.
 
 ```
 Home Assistant / openHAB / Node-RED   (read-only allowlist)
@@ -117,6 +118,12 @@ jarvis-oss impact synology:home-nas:rahul --scenario account_takeover --basis ve
 jarvis-oss neighbors synology:home-nas:finance --depth 2
 jarvis-oss paths keycloak:home:kc-u-1 synology:home-nas:finance --max-hops 4
 jarvis-oss graph stats | verify [--repair] | export --out graph.jsonl | migrate --to memgraph
+
+# Fragment 6: ask the graph (Ollama on localhost by default; --no-llm needs no model)
+jarvis-oss ask "What happens if Rahul's MacBook is stolen?" --explain
+jarvis-oss ask "What can Rahul access?" --no-llm
+jarvis-oss rag context <asset-uid> --scenario stolen
+jarvis-oss rag eval --fixture --no-llm
 
 # Live scan requires nmap on PATH:
 # brew install nmap
@@ -305,13 +312,144 @@ Example (`account_takeover` on a NAS account): its `CAN_READ`/`CAN_WRITE` shares
 
 Every finding prints its proof path (`KIND src -> dst [evidence] (source) @ observed_at`); `--json` returns the same findings plus a `subgraph` of nodes and edges. `--basis` filters groups without changing classification. The memory and Cypher engines return identical results.
 
+## RAG layer (Fragment 6)
+
+`jarvis-oss ask "<question>"` turns a question into Fragment 5 queries, packs the findings as cited, basis-tagged evidence, and has a local model explain them. The graph decides **what** is affected; the model only explains it.
+
+```
+question
+   │
+   ▼
+intent router (rules; optional LLM JSON router)   impact:stolen | compromised | account_takeover,
+   │                                              footprint, neighbors, paths, lookup
+   ▼
+entity linker (exact → token → prefix;            "Rahul's MacBook" → ASSIGNED_TO / HAS_ACCOUNT
+   │           possessives through the graph)     ambiguous → candidates, never a guess
+   ▼
+retrieve (impact() / neighbors / paths / footprint)   read-only; the graph revision is unchanged
+   │
+   ▼
+context pack   [E1..En] evidence items: basis (verified/derived/inferred), section, proof path,
+   │           evidence frame (entities, relations, qualifiers, negatives)
+   │           [G1..Gn] gaps: what the graph cannot tell (tokens, secrets, files, device state, coverage)
+   ▼
+local model (OpenAI-compatible; Ollama default) → structured JSON claims with cites
+   │
+   ▼
+citation validity  ──►  claim support  ──►  drop / one repair round / template fallback
+   │
+   ▼
+answer rendered from supported claims only
+```
+
+### Citation validity is not claim support
+
+A model can cite a real evidence item and still say something that item does not support. Every claim is therefore checked twice, and the two results are reported separately:
+
+- **Citation validity** — every cited id exists in the pack (or was dropped by the token budget and is reported as such).
+- **Claim support** — the cited items actually entail the claim. Deterministic checks against each item's evidence frame:
+  - **entities**: every named entity resolves inside the cited frames; no foreign entities.
+  - **relation**: the claim's relation phrase is licensed by a relationship on the cited path ("has access" needs `CAN_READ`/`CAN_WRITE`, "is backed up" needs `BACKS_UP`).
+  - **qualifiers**: dates, relative times, counts, encrypted/public, MFA type, fresh/failed/disabled/stale must match the frame.
+  - **negation**: "no backup", "not encrypted" need an explicit negative in the frame.
+  - **quantifiers**: "all"/"every"/"only" need an untruncated section with every counted item cited.
+  - **composition**: a multi-hop claim must be backed by one cited chain, not stitched from unrelated items.
+  - **basis wording**: wording must match the weakest cited basis — inferred findings say "potentially exposed" / "possibly accessible"; "has access" is verified-only; "compromised credential" is never allowed (`basis_upgrade`, `basis_downgrade`, `forbidden_wording`).
+  - **judge** (optional, `support.judge: llm`): an extra entailment pass that can only reject, never rescue.
+
+Unsupported claims are dropped. One repair round runs if a required section lost every claim, more than `max_drop_ratio` of claims were dropped, or any claim upgraded its basis. If the repair still fails, or the model is unreachable, the deterministic template answer is used and grounding is reported as `fallback`. `--explain` and `--json` show every claim with its citations, support status, and failed checks, for each model round.
+
+### Local-only guard
+
+Graph context never leaves your network by default. `rag.llm.base_url` must be loopback, a private or link-local address, `localhost`, a single-label host, or a `.local`/`.lan`/`.home`/`.internal` name; anything else is refused unless `rag.llm.allow_remote: true`.
+
+```yaml
+rag:
+  llm:
+    base_url: http://localhost:11434/v1   # Ollama; vLLM and LM Studio also work
+    model: qwen3:8b
+    allow_remote: false
+  max_context_tokens: 3000
+  router: rules                           # rules | rules+llm
+  support:
+    judge: "off"                          # off | llm
+    max_drop_ratio: 0.2
+```
+
+### Example
+
+```
+$ jarvis-oss ask "What happens if Rahul's laptop is stolen?"
+2 of Rahul Khanna's items match 'laptop'
+  - Asset|asset-d833f752a011  macbook-pro.local  (matched "rahul's laptop" by possessive)
+  - Asset|asset-e0beaf8b2975  Conflict Laptop  (matched "rahul's laptop" by possessive)
+Ask again naming one of these, or run: jarvis-oss rag context <key> --scenario <scenario>
+
+$ jarvis-oss ask "What happens if Rahul's MacBook is stolen?" --explain
+stolen: macbook-pro.local (Asset)  graph revision 0
+
+## Devices
+- macbook-pro.local is owned by Rahul Khanna (per snipeit) [E2]
+
+## Accounts
+- keycloak:home:kc-u-1 is potentially exposed: its sessions or credentials may be on macbook-pro.local [E4]
+- github:12345 is potentially exposed through federation with keycloak:home:kc-u-1 [E10]
+
+## Data
+- finance is possibly accessible (read/write) through synology:home-nas:rahul [E6]
+
+## Backups
+- macbook-pro.local:/Users/rahul covers macbook-pro.local via derived:exact_hostname (recoverable: last success 2026-12-22T02:00:03+00:00) [E3]
+
+## What the graph cannot tell
+- Session tokens, cookies, and signed-in browser sessions are never stored in the graph; whether any are on a device is only inferred. [G1]
+- Disk encryption, screen lock, and remote-wipe status of devices are not recorded in the graph. [G3]
+
+## Recommended actions
+- Mitigation: MFA (otp) would still be required to sign in as keycloak:home:kc-u-1. [E4]
+- Restore from macbook-pro.local:/Users/rahul if the data must be rebuilt. [E3]
+- Revoke active sessions and rotate passwords for the potentially exposed accounts listed above.
+
+Evidence: 2 verified, 1 derived, 8 inferred
+
+grounding: partial  claims=24  citation_valid=24  supported=23  rounds=1  model=qwen3:8b  revision=0
+model round 1:
+  [supported] cites=E4 (valid) keycloak:home:kc-u-1 is potentially exposed: ...
+  [unsupported] cites=E6 (valid) Rahul has access to finance  failed: basis_upgrade, ...
+```
+
+(Abridged.) `--no-llm` renders the same structure from deterministic template claims; `--context-only` prints the exact pack the model sees. `jarvis-oss rag context <key> --scenario stolen` builds the pack for a known key with no routing.
+
+`jarvis-oss rag eval [--no-llm] [--fixture]` runs the golden set (`tests/fixtures/rag/questions.yaml`) and the adversarial answers (`tests/fixtures/rag/adversarial_answers.yaml`: valid citations, unsupported claims) and reports routing and linking accuracy, then, separately, citation validity, claim support rate, unsupported claims by failed check, wording violations, fallback rate, and how many adversarial answers were caught. It is the measurement hook for tuning local models.
+
+### Framework adapters
+
+The core has no framework dependency. Thin retrievers return one document per evidence item or gap, with `id`, `basis`, `section`, and `revision` in the metadata, so citations and evidence classes survive inside framework pipelines:
+
+```bash
+pip install 'jarvis-oss[langchain]'   # or [llamaindex], [haystack], [rag-all]
+```
+
+```python
+from jarvis_oss.rag.adapters.langchain import JarvisGraphRetriever      # LangChain BaseRetriever
+docs = JarvisGraphRetriever(store=store).invoke("What happens if Rahul's MacBook is stolen?")
+
+from jarvis_oss.rag.adapters.llamaindex import JarvisGraphRetriever     # LlamaIndex BaseRetriever
+nodes = JarvisGraphRetriever(store).retrieve("What can Rahul access?")
+
+from jarvis_oss.rag.adapters.haystack import JarvisGraphRetriever       # Haystack 2 component
+pipeline.add_component("jarvis", JarvisGraphRetriever(store=store))
+```
+
+An ambiguous or unknown subject returns a single `kind: unresolved` document listing the candidates. Adapters retrieve only; claim support checking runs in `ask`.
+
 ## Tests
 
 ```bash
 pytest
 ```
 
-Unit tests use fixtures and an in-memory store. Cypher integration tests are parameterized over Neo4j and Memgraph and run only when each Bolt endpoint is reachable (`NEO4J_URI`, `MEMGRAPH_URI`). Tests that wipe the database — engine parity, delta vs full hydration, interrupted commits and syncs, concurrent writers — also require an explicit opt-in:
+Unit tests use fixtures and an in-memory store; RAG tests mock the local model with `httpx.MockTransport`, and the framework adapter tests run only when the matching extra is installed (`pip install -e ".[dev,rag-all]"`). Cypher integration tests are parameterized over Neo4j and Memgraph and run only when each Bolt endpoint is reachable (`NEO4J_URI`, `MEMGRAPH_URI`). Tests that wipe the database — engine parity, delta vs full hydration, interrupted commits and syncs, concurrent writers — also require an explicit opt-in:
 
 ```bash
 docker compose up -d && docker compose --profile memgraph up -d memgraph

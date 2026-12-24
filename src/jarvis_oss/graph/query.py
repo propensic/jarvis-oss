@@ -161,6 +161,14 @@ class QueryEngine(ABC):
     @abstractmethod
     def revision(self) -> int | None: ...
 
+    @abstractmethod
+    def iter_nodes(self) -> Iterable[tuple[str, dict[str, Any]]]:
+        """Every non-internal, non-redirected node as (id, properties). Used to build entity indexes."""
+
+    @abstractmethod
+    def alias_facts(self, fields: Iterable[str]) -> dict[str, list[tuple[str, str]]]:
+        """Live (field, value) assertion rows for the given fields, grouped by node id."""
+
     # ------------------------------------------------------------------ helpers
 
     def incident(self, nid: str, *, types: Iterable[str] | None = None, include_stale: bool = False) -> list[EdgeRef]:
@@ -378,6 +386,25 @@ class MemoryQueryEngine(QueryEngine):
                 rows.append({"field": props.get("field"), "value": props.get("value"), "source": props.get("source")})
         return sorted(rows, key=lambda r: (str(r["field"]), str(r["value"]), str(r["source"])))
 
+    def iter_nodes(self):
+        for nid in sorted(self._proj.nodes):
+            label, _ = split_node_id(nid)
+            if label not in NODES or node_type(label).internal:
+                continue
+            props = self.node(nid) or {}
+            if not props.get("merged_into"):
+                yield nid, props
+
+    def alias_facts(self, fields):
+        wanted = set(fields)
+        out: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for nid, aids in self._about.items():
+            for aid in aids:
+                props = self._proj.nodes.get(aid) or {}
+                if props.get("field") in wanted and not props.get("stale") and props.get("value") is not None:
+                    out[nid].append((str(props["field"]), str(props["value"])))
+        return {nid: sorted(set(rows)) for nid, rows in out.items()}
+
 
 class CypherQueryEngine(QueryEngine):
     """Runs each primitive in the database through a read-access session."""
@@ -470,6 +497,37 @@ class CypherQueryEngine(QueryEngine):
         )
         out = [{"field": r["field"], "value": r["value"], "source": r["source"]} for r in rows]
         return sorted(out, key=lambda r: (str(r["field"]), str(r["value"]), str(r["source"])))
+
+    def iter_nodes(self):
+        for spec in sorted(NODES.values(), key=lambda s: s.label):
+            if spec.internal:
+                continue
+            for row in self._run(f"MATCH (n:{spec.label}) WHERE n.merged_into IS NULL RETURN properties(n) AS p"):
+                props = dict(row["p"])
+                if props.get(spec.key) is None:
+                    continue
+                nid = self._remember(spec.label, props)
+                yield nid, self._cache[nid] or {}
+
+    def alias_facts(self, fields):
+        rows = self._run(
+            """
+            MATCH (x:Assertion)-[:ABOUT]->(n)
+            WHERE x.field IN $fields AND coalesce(x.stale, false) = false AND x.value IS NOT NULL
+            RETURN labels(n) AS l, properties(n) AS p, x.field AS f, x.value AS v
+            """,
+            fields=sorted(set(fields)),
+        )
+        out: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        for row in rows:
+            label = self._primary(row["l"])
+            if label is None or node_type(label).internal:
+                continue
+            key = dict(row["p"]).get(node_type(label).key)
+            if key is None:
+                continue
+            out[node_id(label, key)].add((str(row["f"]), str(row["v"])))
+        return {nid: sorted(rows_) for nid, rows_ in out.items()}
 
 
 def engine_for(store: Any, *, prefer: str | None = None) -> QueryEngine:

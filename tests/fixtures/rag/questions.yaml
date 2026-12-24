@@ -1,0 +1,60 @@
+# Golden set for `jarvis-oss rag eval --fixture` and tests/test_rag_ask.py, over tests/graph_fixtures.build_home.
+# Asset uids are random per build, so subjects are named, not keyed.
+cases:
+  - id: stolen-macbook
+    question: "What happens if Rahul's MacBook is stolen?"
+    expect: {kind: impact, scenario: stolen, subject_name: macbook-pro.local, subject_label: Asset, sections: [Devices, Accounts, Data, Backups]}
+  - id: stolen-laptop-ambiguous
+    question: "What happens if Rahul's laptop is stolen?"
+    expect: {kind: impact, scenario: stolen, status: ambiguous, candidates: 2}
+  - id: stolen-by-hostname
+    question: "What if macbook-pro.local is stolen?"
+    expect: {kind: impact, scenario: stolen, subject_name: macbook-pro.local, subject_label: Asset}
+  - id: stolen-by-name
+    question: "What happens if the Conflict Laptop is stolen?"
+    expect: {kind: impact, scenario: stolen, subject_name: Conflict Laptop, subject_label: Asset, sections: [Backups]}
+  - id: stolen-nas
+    question: "What happens if the NAS is stolen?"
+    expect: {kind: impact, scenario: stolen, subject_name: nas.local, subject_label: Asset, sections: [Data, Backups]}
+  - id: compromised-nas
+    question: "What if home-nas is compromised?"
+    expect: {kind: impact, scenario: compromised, subject_name: nas.local, subject_label: Asset, sections: [Applications, Data]}
+  - id: takeover-nas-account
+    question: "What if Rahul's NAS account is taken over?"
+    expect: {kind: impact, scenario: account_takeover, subject_name: "synology:home-nas:rahul", subject_label: Account, sections: [Data, Devices]}
+  - id: takeover-by-key
+    question: "What if synology:home-nas:rahul is taken over?"
+    expect: {kind: impact, scenario: account_takeover, subject_name: "synology:home-nas:rahul", subject_label: Account}
+  - id: takeover-keycloak-hacked
+    question: "What happens if Rahul's keycloak account is hacked?"
+    expect: {kind: impact, scenario: account_takeover, subject_name: "keycloak:home:kc-u-1", subject_label: Account, sections: [Accounts]}
+  - id: footprint-access
+    question: "What can Rahul access?"
+    expect: {kind: footprint, subject_name: Rahul Khanna, subject_label: Person, sections: [Devices, Accounts, Data]}
+  - id: footprint-which-accounts
+    question: "Which accounts does Rahul have?"
+    expect: {kind: footprint, subject_name: Rahul Khanna, subject_label: Person}
+  - id: neighbors-finance
+    question: "Show me what is connected to the finance share"
+    expect: {kind: neighbors, subject_name: finance, subject_label: Dataset}
+  - id: neighbors-nas
+    question: "What is connected to nas.local?"
+    expect: {kind: neighbors, subject_name: nas.local, subject_label: Asset}
+  - id: paths-keycloak-finance
+    question: "How is keycloak:home:kc-u-1 connected to finance?"
+    expect: {kind: paths, subject_name: "keycloak:home:kc-u-1", subject_label: Account, sections: [Connections]}
+  - id: paths-person-finance
+    question: "How is Rahul Khanna connected to finance?"
+    expect: {kind: paths, subject_name: Rahul Khanna, subject_label: Person}
+  - id: lookup-finance
+    question: "Who can access finance?"
+    expect: {kind: lookup, subject_name: finance, subject_label: Dataset}
+  - id: unknown-person
+    question: "What happens if Bob's laptop is stolen?"
+    expect: {kind: impact, scenario: stolen, status: not_found}
+  - id: unknown-thing
+    question: "What happens if the toaster is stolen?"
+    expect: {kind: impact, scenario: stolen, status: not_found}
+  - id: person-without-phone
+    question: "What if Rahul's phone is lost?"
+    expect: {kind: impact, scenario: stolen, status: not_found}
