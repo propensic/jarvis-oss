@@ -1,83 +1,78 @@
-// Fragment 1 asset graph — Neo4j 5 Community / Memgraph-compatible (no APOC)
+// GENERATED from jarvis_oss.graph.ontology via Neo4jDialect.schema_statements(); do not edit.
+// schema_version: cb75be310812f93c
+// Regenerate: python -m jarvis_oss.graph.dialect > src/jarvis_oss/graph/schema.cypher
 
-CREATE CONSTRAINT asset_uid IF NOT EXISTS
-FOR (a:Asset) REQUIRE a.uid IS UNIQUE;
-
-CREATE CONSTRAINT asset_source_key IF NOT EXISTS
-FOR (s:AssetSource) REQUIRE s.key IS UNIQUE;
-
-CREATE CONSTRAINT assertion_uid IF NOT EXISTS
-FOR (x:Assertion) REQUIRE x.uid IS UNIQUE;
-
-CREATE CONSTRAINT ip_address_value IF NOT EXISTS
-FOR (i:IpAddress) REQUIRE i.value IS UNIQUE;
-
-CREATE CONSTRAINT network_segment_name IF NOT EXISTS
-FOR (n:NetworkSegment) REQUIRE n.name IS UNIQUE;
-
-CREATE CONSTRAINT person_key IF NOT EXISTS
-FOR (p:Person) REQUIRE p.key IS UNIQUE;
-
-CREATE CONSTRAINT application_key IF NOT EXISTS
-FOR (a:Application) REQUIRE a.key IS UNIQUE;
-
-CREATE CONSTRAINT service_key IF NOT EXISTS
-FOR (s:Service) REQUIRE s.key IS UNIQUE;
-
-CREATE CONSTRAINT risk_asset_uid IF NOT EXISTS
-FOR (r:RiskScore) REQUIRE r.asset_uid IS UNIQUE;
-
-CREATE CONSTRAINT dns_name_value IF NOT EXISTS
-FOR (d:DnsName) REQUIRE d.value IS UNIQUE;
-
-CREATE CONSTRAINT risk_signal_uid IF NOT EXISTS
-FOR (s:RiskSignal) REQUIRE s.uid IS UNIQUE;
-
-CREATE CONSTRAINT signal_occurrence_uid IF NOT EXISTS
-FOR (o:SignalOccurrence) REQUIRE o.uid IS UNIQUE;
-
-CREATE CONSTRAINT sentinel_asset_uid IF NOT EXISTS
-FOR (s:SentinelScore) REQUIRE s.asset_uid IS UNIQUE;
-
-CREATE CONSTRAINT applied_record_id IF NOT EXISTS
-FOR (r:AppliedRecord) REQUIRE r.id IS UNIQUE;
-
-CREATE CONSTRAINT ingest_checkpoint_key IF NOT EXISTS
-FOR (c:IngestCheckpoint) REQUIRE c.key IS UNIQUE;
-
-// Fragment 3 identity graph
-
-CREATE CONSTRAINT account_key IF NOT EXISTS
-FOR (a:Account) REQUIRE a.key IS UNIQUE;
-
-CREATE CONSTRAINT directory_key IF NOT EXISTS
-FOR (d:Directory) REQUIRE d.key IS UNIQUE;
-
-CREATE CONSTRAINT identity_group_key IF NOT EXISTS
-FOR (g:IdentityGroup) REQUIRE g.key IS UNIQUE;
-
-CREATE CONSTRAINT identity_app_key IF NOT EXISTS
-FOR (a:IdentityApp) REQUIRE a.key IS UNIQUE;
-
-CREATE CONSTRAINT identity_score_person_key IF NOT EXISTS
-FOR (s:IdentityScore) REQUIRE s.person_key IS UNIQUE;
-
-// Fragment 4 device automation
-
-CREATE CONSTRAINT automation_hub_key IF NOT EXISTS
-FOR (h:AutomationHub) REQUIRE h.key IS UNIQUE;
-
-CREATE CONSTRAINT entity_key IF NOT EXISTS
-FOR (e:Entity) REQUIRE e.key IS UNIQUE;
-
-CREATE CONSTRAINT area_key IF NOT EXISTS
-FOR (a:Area) REQUIRE a.key IS UNIQUE;
-
-CREATE CONSTRAINT automation_key IF NOT EXISTS
-FOR (a:Automation) REQUIRE a.key IS UNIQUE;
-
-CREATE CONSTRAINT state_change_uid IF NOT EXISTS
-FOR (s:StateChange) REQUIRE s.uid IS UNIQUE;
-
-CREATE CONSTRAINT automation_score_asset_uid IF NOT EXISTS
-FOR (s:AutomationScore) REQUIRE s.asset_uid IS UNIQUE;
+CREATE CONSTRAINT asset_uid IF NOT EXISTS FOR (n:Asset) REQUIRE n.uid IS UNIQUE;
+CREATE CONSTRAINT asset_source_key IF NOT EXISTS FOR (n:AssetSource) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT entity_key IF NOT EXISTS FOR (n:Entity) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT automation_hub_key IF NOT EXISTS FOR (n:AutomationHub) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT area_key IF NOT EXISTS FOR (n:Area) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT state_change_uid IF NOT EXISTS FOR (n:StateChange) REQUIRE n.uid IS UNIQUE;
+CREATE CONSTRAINT person_key IF NOT EXISTS FOR (n:Person) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT account_key IF NOT EXISTS FOR (n:Account) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT directory_key IF NOT EXISTS FOR (n:Directory) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT identity_group_key IF NOT EXISTS FOR (n:IdentityGroup) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT application_key IF NOT EXISTS FOR (n:Application) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT identity_app_key IF NOT EXISTS FOR (n:IdentityApp) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT automation_key IF NOT EXISTS FOR (n:Automation) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT service_key IF NOT EXISTS FOR (n:Service) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT ip_address_value IF NOT EXISTS FOR (n:IpAddress) REQUIRE n.value IS UNIQUE;
+CREATE CONSTRAINT network_segment_name IF NOT EXISTS FOR (n:NetworkSegment) REQUIRE n.name IS UNIQUE;
+CREATE CONSTRAINT dns_name_value IF NOT EXISTS FOR (n:DnsName) REQUIRE n.value IS UNIQUE;
+CREATE CONSTRAINT risk_signal_uid IF NOT EXISTS FOR (n:RiskSignal) REQUIRE n.uid IS UNIQUE;
+CREATE CONSTRAINT signal_occurrence_uid IF NOT EXISTS FOR (n:SignalOccurrence) REQUIRE n.uid IS UNIQUE;
+CREATE CONSTRAINT data_store_key IF NOT EXISTS FOR (n:DataStore) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT dataset_key IF NOT EXISTS FOR (n:Dataset) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT backup_job_key IF NOT EXISTS FOR (n:BackupJob) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT assertion_uid IF NOT EXISTS FOR (n:Assertion) REQUIRE n.uid IS UNIQUE;
+CREATE CONSTRAINT risk_asset_uid IF NOT EXISTS FOR (n:RiskScore) REQUIRE n.asset_uid IS UNIQUE;
+CREATE CONSTRAINT sentinel_asset_uid IF NOT EXISTS FOR (n:SentinelScore) REQUIRE n.asset_uid IS UNIQUE;
+CREATE CONSTRAINT identity_score_person_key IF NOT EXISTS FOR (n:IdentityScore) REQUIRE n.person_key IS UNIQUE;
+CREATE CONSTRAINT automation_score_asset_uid IF NOT EXISTS FOR (n:AutomationScore) REQUIRE n.asset_uid IS UNIQUE;
+CREATE CONSTRAINT data_score_asset_uid IF NOT EXISTS FOR (n:DataScore) REQUIRE n.asset_uid IS UNIQUE;
+CREATE CONSTRAINT applied_record_id IF NOT EXISTS FOR (n:AppliedRecord) REQUIRE n.id IS UNIQUE;
+CREATE CONSTRAINT ingest_checkpoint_key IF NOT EXISTS FOR (n:IngestCheckpoint) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT unattributed_key IF NOT EXISTS FOR (n:Unattributed) REQUIRE n.key IS UNIQUE;
+CREATE CONSTRAINT graph_meta_id IF NOT EXISTS FOR (n:GraphMeta) REQUIRE n.id IS UNIQUE;
+CREATE CONSTRAINT tombstone_uid IF NOT EXISTS FOR (n:Tombstone) REQUIRE n.uid IS UNIQUE;
+CREATE INDEX tombstone_rev IF NOT EXISTS FOR (t:Tombstone) ON (t.rev);
+CREATE INDEX rel_describes_ident IF NOT EXISTS FOR ()-[r:DESCRIBES]-() ON (r._ident);
+CREATE INDEX rel_about_ident IF NOT EXISTS FOR ()-[r:ABOUT]-() ON (r._ident);
+CREATE INDEX rel_asserts_ident IF NOT EXISTS FOR ()-[r:ASSERTS]-() ON (r._ident);
+CREATE INDEX rel_conflicts_with_ident IF NOT EXISTS FOR ()-[r:CONFLICTS_WITH]-() ON (r._ident);
+CREATE INDEX rel_possible_duplicate_ident IF NOT EXISTS FOR ()-[r:POSSIBLE_DUPLICATE]-() ON (r._ident);
+CREATE INDEX rel_has_ip_ident IF NOT EXISTS FOR ()-[r:HAS_IP]-() ON (r._ident);
+CREATE INDEX rel_in_segment_ident IF NOT EXISTS FOR ()-[r:IN_SEGMENT]-() ON (r._ident);
+CREATE INDEX rel_assigned_to_ident IF NOT EXISTS FOR ()-[r:ASSIGNED_TO]-() ON (r._ident);
+CREATE INDEX rel_runs_app_ident IF NOT EXISTS FOR ()-[r:RUNS_APP]-() ON (r._ident);
+CREATE INDEX rel_exposes_ident IF NOT EXISTS FOR ()-[r:EXPOSES]-() ON (r._ident);
+CREATE INDEX rel_has_risk_ident IF NOT EXISTS FOR ()-[r:HAS_RISK]-() ON (r._ident);
+CREATE INDEX rel_comm_with_ident IF NOT EXISTS FOR ()-[r:COMM_WITH]-() ON (r._ident);
+CREATE INDEX rel_queried_ident IF NOT EXISTS FOR ()-[r:QUERIED]-() ON (r._ident);
+CREATE INDEX rel_has_signal_ident IF NOT EXISTS FOR ()-[r:HAS_SIGNAL]-() ON (r._ident);
+CREATE INDEX rel_has_occurrence_ident IF NOT EXISTS FOR ()-[r:HAS_OCCURRENCE]-() ON (r._ident);
+CREATE INDEX rel_has_sentinel_ident IF NOT EXISTS FOR ()-[r:HAS_SENTINEL]-() ON (r._ident);
+CREATE INDEX rel_in_directory_ident IF NOT EXISTS FOR ()-[r:IN_DIRECTORY]-() ON (r._ident);
+CREATE INDEX rel_has_account_ident IF NOT EXISTS FOR ()-[r:HAS_ACCOUNT]-() ON (r._ident);
+CREATE INDEX rel_federated_as_ident IF NOT EXISTS FOR ()-[r:FEDERATED_AS]-() ON (r._ident);
+CREATE INDEX rel_member_of_ident IF NOT EXISTS FOR ()-[r:MEMBER_OF]-() ON (r._ident);
+CREATE INDEX rel_can_access_ident IF NOT EXISTS FOR ()-[r:CAN_ACCESS]-() ON (r._ident);
+CREATE INDEX rel_hosted_by_ident IF NOT EXISTS FOR ()-[r:HOSTED_BY]-() ON (r._ident);
+CREATE INDEX rel_has_identity_score_ident IF NOT EXISTS FOR ()-[r:HAS_IDENTITY_SCORE]-() ON (r._ident);
+CREATE INDEX rel_has_entity_ident IF NOT EXISTS FOR ()-[r:HAS_ENTITY]-() ON (r._ident);
+CREATE INDEX rel_managed_by_ident IF NOT EXISTS FOR ()-[r:MANAGED_BY]-() ON (r._ident);
+CREATE INDEX rel_in_area_ident IF NOT EXISTS FOR ()-[r:IN_AREA]-() ON (r._ident);
+CREATE INDEX rel_in_hub_ident IF NOT EXISTS FOR ()-[r:IN_HUB]-() ON (r._ident);
+CREATE INDEX rel_defined_in_ident IF NOT EXISTS FOR ()-[r:DEFINED_IN]-() ON (r._ident);
+CREATE INDEX rel_triggered_by_ident IF NOT EXISTS FOR ()-[r:TRIGGERED_BY]-() ON (r._ident);
+CREATE INDEX rel_reads_ident IF NOT EXISTS FOR ()-[r:READS]-() ON (r._ident);
+CREATE INDEX rel_acts_on_ident IF NOT EXISTS FOR ()-[r:ACTS_ON]-() ON (r._ident);
+CREATE INDEX rel_changed_ident IF NOT EXISTS FOR ()-[r:CHANGED]-() ON (r._ident);
+CREATE INDEX rel_runs_on_ident IF NOT EXISTS FOR ()-[r:RUNS_ON]-() ON (r._ident);
+CREATE INDEX rel_has_automation_score_ident IF NOT EXISTS FOR ()-[r:HAS_AUTOMATION_SCORE]-() ON (r._ident);
+CREATE INDEX rel_stored_on_ident IF NOT EXISTS FOR ()-[r:STORED_ON]-() ON (r._ident);
+CREATE INDEX rel_backs_up_ident IF NOT EXISTS FOR ()-[r:BACKS_UP]-() ON (r._ident);
+CREATE INDEX rel_writes_to_ident IF NOT EXISTS FOR ()-[r:WRITES_TO]-() ON (r._ident);
+CREATE INDEX rel_can_read_ident IF NOT EXISTS FOR ()-[r:CAN_READ]-() ON (r._ident);
+CREATE INDEX rel_can_write_ident IF NOT EXISTS FOR ()-[r:CAN_WRITE]-() ON (r._ident);
+CREATE INDEX rel_has_data_score_ident IF NOT EXISTS FOR ()-[r:HAS_DATA_SCORE]-() ON (r._ident);

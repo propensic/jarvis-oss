@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from jarvis_oss.graph.models import IdentityScore, ensure_aware, utcnow
-from jarvis_oss.graph.store import GraphStore, Neo4jStore
+from jarvis_oss.graph.store import GraphStore, CypherStore
 
 STALE_AFTER = timedelta(days=14)
 
@@ -17,7 +17,7 @@ def compute_identity(
     now: datetime | None = None,
 ) -> IdentityScore:
     now = ensure_aware(now or utcnow())
-    mem = store._memory if isinstance(store, Neo4jStore) else store
+    mem = store._memory if isinstance(store, CypherStore) else store
     resolved = mem.resolve_person_key(person_key)
 
     accounts = mem.accounts_for_person(resolved, include_stale=True)

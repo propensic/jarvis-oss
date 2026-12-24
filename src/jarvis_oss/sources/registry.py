@@ -9,6 +9,7 @@ from jarvis_oss.sources.authelia import AutheliaSource
 from jarvis_oss.sources.authentik import AuthentikSource
 from jarvis_oss.sources.base import (
     AutomationSource,
+    DataSource,
     DiscoverySource,
     IdentitySource,
     SourceConfig,
@@ -23,7 +24,9 @@ from jarvis_oss.sources.nodered import NodeRedSource
 from jarvis_oss.sources.openaudit import OpenAuditSource
 from jarvis_oss.sources.openhab import OpenHABSource
 from jarvis_oss.sources.snipeit import SnipeITSource
+from jarvis_oss.sources.restic import ResticSource
 from jarvis_oss.sources.suricata import SuricataSource
+from jarvis_oss.sources.synology import SynologySource
 from jarvis_oss.sources.wazuh import WazuhSource
 from jarvis_oss.sources.zabbix import ZabbixSource
 from jarvis_oss.sources.zabbix_problems import ZabbixProblemsSource
@@ -60,6 +63,21 @@ automation_registry: dict[str, Type[AutomationSource]] = {
     "openhab": OpenHABSource,
     "nodered": NodeRedSource,
 }
+
+
+data_registry: dict[str, Type[DataSource]] = {
+    "synology": SynologySource,
+    "restic": ResticSource,
+}
+
+
+def build_data_source(name: str, config: SourceConfig | None = None, **options) -> DataSource:
+    if name not in data_registry:
+        raise KeyError(f"unknown data source: {name}")
+    cfg = config or SourceConfig(name=name, options=options)
+    if options:
+        cfg.options.update(options)
+    return data_registry[name](cfg)
 
 
 def build_automation_source(name: str, config: SourceConfig | None = None, **options) -> AutomationSource:

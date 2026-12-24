@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from hashlib import sha1
 from typing import Iterable
 from urllib.parse import urlparse
@@ -24,7 +25,7 @@ from jarvis_oss.graph.models import (
     normalize_value,
     utcnow,
 )
-from jarvis_oss.graph.store import GraphStore, Neo4jStore
+from jarvis_oss.graph.store import GraphStore, CypherStore
 
 
 def _id_assertion_uid(target_kind: str, target_key: str, source: str, field: str, value_key: str = "") -> str:
@@ -45,9 +46,16 @@ def _extract_hostname(url: str | None) -> str | None:
     return host.casefold() if host else None
 
 
+# HAS_ACCOUNT evidence: how the Person was resolved for the Account.
+VERIFIED_EMAIL = "derived:verified_email"  # the IdP reported the shared email as verified
+UNVERIFIED_EMAIL = "derived:unverified_email"  # email joined but the IdP does not report verification
+ACCOUNT_IDENTITY = "derived:account_identity"  # the Person is the Account itself (no join)
+PERSON_RESOLUTION = "derived:person_resolution"  # carried over from an earlier resolution
+
+
 def _asset_hostname_map(store: GraphStore) -> dict[str, str]:
     """Map exact case-folded asset name assertions to asset uid."""
-    mem = store._memory if isinstance(store, Neo4jStore) else store
+    mem = store._memory if isinstance(store, CypherStore) else store
     mapping: dict[str, str] = {}
     for asset in mem.list_assets():
         for assertion in mem.assertions_for(asset.uid, include_stale=False):
@@ -77,27 +85,79 @@ def _live_emails_for_person(
     return emails
 
 
+def _reresolved_evidence(mem, obs: IdentityObservation, person_key: str, changeset: IdentityChangeSet) -> str:
+    """Evidence for an existing link, re-derived from this observation and the current graph."""
+    if person_key == obs.account_key:
+        return ACCOUNT_IDENTITY
+    email_norm = normalize_key(obs.email)
+    if email_norm and obs.email_join == "verified_only":
+        holder = _verified_email_holder(mem, email_norm, changeset, exclude_source=obs.source)
+        return VERIFIED_EMAIL if holder == person_key else PERSON_RESOLUTION
+    if email_norm and person_key == f"email:{email_norm}":
+        return VERIFIED_EMAIL if obs.email_verified else UNVERIFIED_EMAIL
+    return PERSON_RESOLUTION
+
+
+def _verified_email_holder(
+    mem, email_norm: str, changeset: IdentityChangeSet, *, exclude_source: str | None = None
+) -> str | None:
+    """The live Person holding ``email_norm`` through a HAS_ACCOUNT resolved by a verified email.
+
+    ``exclude_source`` drops links made by the asking source so a joined account never vouches for itself.
+    """
+    candidates = [
+        e
+        for e in list(mem.identity_edges_for(kind="HAS_ACCOUNT", include_stale=False)) + changeset.edges
+        if e.kind == "HAS_ACCOUNT"
+        and not e.stale
+        and e.meta.get("evidence") == VERIFIED_EMAIL
+        and e.source != exclude_source
+    ]
+    holders = set()
+    for edge in candidates:
+        person = mem.resolve_person_key(edge.src_key)
+        if email_norm in _live_emails_for_person(mem, person, changeset.assertions):
+            holders.add(person)
+    return next(iter(holders)) if len(holders) == 1 else None
+
+
 def _resolve_person_for_account(
     mem,
     obs: IdentityObservation,
     changeset: IdentityChangeSet,
-) -> tuple[str, bool]:
-    """Return (person_key, had_email_conflict).
+) -> tuple[str, bool, str]:
+    """Return (person_key, had_email_conflict, HAS_ACCOUNT evidence).
 
-    1. Existing live HAS_ACCOUNT for this account key -> keep it (never move on email change).
+    1. Existing live HAS_ACCOUNT for this account key -> keep it (never move on email change);
+       evidence is re-derived from the current observation. Exception: a ``verified_only``
+       account still on its own placeholder Person moves to a verified-email holder once one exists.
     2. First-seen account with normalized email -> join email:{email} only if no live email conflict.
+       ``email_join="verified_only"`` sources (free-text emails, e.g. NAS users) join only an
+       existing Person that already holds the email through an IdP-verified account.
     3. Else -> account_key.
     """
+    email_norm = normalize_key(obs.email)
     existing_person = mem.person_for_account(obs.account_key, include_stale=False)
     if existing_person:
-        return existing_person, False
+        if existing_person == obs.account_key and email_norm and obs.email_join == "verified_only":
+            holder = _verified_email_holder(mem, email_norm, changeset, exclude_source=obs.source)
+            if holder is not None and holder != existing_person:
+                for prior in mem.identity_edges_for(dst_key=obs.account_key, kind="HAS_ACCOUNT", include_stale=False):
+                    changeset.edges.append(replace(prior, stale=True))
+                return holder, False, VERIFIED_EMAIL
+        return existing_person, False, _reresolved_evidence(mem, obs, existing_person, changeset)
 
     for edge in changeset.edges:
         if edge.kind == "HAS_ACCOUNT" and edge.dst_key == obs.account_key and not edge.stale:
-            return edge.src_key, False
+            return edge.src_key, False, edge.meta.get("evidence") or PERSON_RESOLUTION
 
-    email_norm = normalize_key(obs.email)
+    if email_norm and obs.email_join == "verified_only":
+        holder = _verified_email_holder(mem, email_norm, changeset, exclude_source=obs.source)
+        if holder is not None:
+            return holder, False, VERIFIED_EMAIL
+        return obs.account_key, False, ACCOUNT_IDENTITY
     if email_norm:
+        email_evidence = VERIFIED_EMAIL if obs.email_verified else UNVERIFIED_EMAIL
         candidate = f"email:{email_norm}"
         existing_candidate = mem.get_person(candidate) or next(
             (p for p in changeset.people if p.key == candidate), None
@@ -107,8 +167,8 @@ def _resolve_person_for_account(
             conflicting = {e for e in live_emails if e != email_norm}
             if conflicting:
                 changeset.possible_duplicates.append((existing_candidate.key, obs.account_key))
-                return obs.account_key, True
-            return existing_candidate.key, False
+                return obs.account_key, True, ACCOUNT_IDENTITY
+            return existing_candidate.key, False, email_evidence
 
         # Also check if another Person already holds this email with conflicting live claims
         for p in list(mem.people.values()) + changeset.people:
@@ -118,12 +178,12 @@ def _resolve_person_for_account(
             if email_norm in live_emails:
                 if len(live_emails) > 1:
                     changeset.possible_duplicates.append((p.key, obs.account_key))
-                    return obs.account_key, True
-                return p.key, False
+                    return obs.account_key, True, ACCOUNT_IDENTITY
+                return p.key, False, email_evidence
 
-        return candidate, False
+        return candidate, False, email_evidence
 
-    return obs.account_key, False
+    return obs.account_key, False, ACCOUNT_IDENTITY
 
 
 def _upsert_scalar_assertion(
@@ -188,7 +248,7 @@ def merge_identity_observations(
     *,
     mark_missing_stale: bool = True,
 ) -> IdentityChangeSet:
-    mem = store._memory if isinstance(store, Neo4jStore) else store
+    mem = store._memory if isinstance(store, CypherStore) else store
     mem.hydrate_people_from_edges()
     changeset = IdentityChangeSet()
     obs_list = list(observations)
@@ -208,11 +268,13 @@ def merge_identity_observations(
 
         changeset.directories.append(Directory(key=dir_key, source=obs.source, name=obs.directory))
 
-        person_key, _had_conflict = _resolve_person_for_account(mem, obs, changeset)
+        person_key, _had_conflict, account_evidence = _resolve_person_for_account(mem, obs, changeset)
         changeset.touched_person_keys.add(person_key)
         changeset.touched_account_keys.add(acct_key)
 
         display_name = normalize_value(obs.display_name) or normalize_value(obs.username)
+        if obs.email_join == "verified_only" and person_key != acct_key:
+            display_name = None
         changeset.people.append(Person(key=person_key, display_name=display_name))
 
         changeset.accounts.append(
@@ -244,6 +306,7 @@ def merge_identity_observations(
                 dst_key=acct_key,
                 source=obs.source,
                 observed_at=observed_at,
+                meta={"evidence": account_evidence},
             )
         )
 
@@ -483,6 +546,7 @@ def merge_identity_observations(
                                     source=edge.source,
                                     observed_at=now,
                                     stale=True,
+                                    meta=dict(edge.meta),
                                 )
                             )
 

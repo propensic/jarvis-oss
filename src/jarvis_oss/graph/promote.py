@@ -5,15 +5,15 @@ from __future__ import annotations
 from jarvis_oss.graph.models import Observation, normalize_mac, normalize_serial, normalize_value
 from jarvis_oss.graph.risk import compute_risk
 from jarvis_oss.graph.sentinel import compute_sentinel
-from jarvis_oss.graph.store import GraphStore, InMemoryStore, Neo4jStore
+from jarvis_oss.graph.store import GraphStore, InMemoryStore, CypherStore
 
 
 def _store_mem(store: GraphStore) -> InMemoryStore:
-    if isinstance(store, Neo4jStore):
+    if isinstance(store, CypherStore):
         return store._memory
     if isinstance(store, InMemoryStore):
         return store
-    raise TypeError("promotion requires InMemoryStore or Neo4jStore")
+    raise TypeError("promotion requires InMemoryStore or CypherStore")
 
 
 def _is_observed_host(store: GraphStore, uid: str) -> bool:
@@ -170,5 +170,5 @@ def _promote(store: GraphStore, observed_uid: str, survivor: str) -> None:
     mem.risks[survivor] = compute_risk(mem, survivor)
     mem.sentinels[survivor] = compute_sentinel(mem, survivor)
 
-    if isinstance(store, Neo4jStore):
+    if isinstance(store, CypherStore):
         store.sync_memory()

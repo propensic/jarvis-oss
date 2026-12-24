@@ -89,6 +89,40 @@ NODERED_HTTP = HttpAllowlist(
 )
 
 
+@dataclass(frozen=True)
+class ApiAllowlist:
+    """For RPC-style APIs (Synology DSM) where the operation is ``api`` + ``method``, not the path."""
+
+    calls: frozenset[tuple[str, str]]
+    name: str = "api"
+
+    def check(self, api: str, method: str) -> None:
+        if (api, method) not in self.calls:
+            raise ReadOnlyViolation(f"{self.name}: {api}.{method} is not on the read-only allowlist")
+
+
+def _list_get(*apis: str) -> set[tuple[str, str]]:
+    return {(api, method) for api in apis for method in ("list", "get")}
+
+
+SYNOLOGY_API = ApiAllowlist(
+    calls=frozenset(
+        {("SYNO.API.Auth", "login"), ("SYNO.API.Auth", "logout"), ("SYNO.Core.System", "info")}
+        | _list_get(
+            "SYNO.Core.Share",
+            "SYNO.Core.User",
+            "SYNO.Core.Group",
+            "SYNO.Core.Group.Member",
+            "SYNO.Core.Share.Permission",
+            "SYNO.Core.Storage.Volume",
+            "SYNO.Core.Network.Interface",
+            "SYNO.Backup.Task",
+        )
+    ),
+    name="synology",
+)
+
+
 class ReadOnlyHttpClient:
     """httpx wrapper that checks every request against an allowlist before sending."""
 

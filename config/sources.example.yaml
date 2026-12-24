@@ -4,13 +4,21 @@
 # jarvis-oss automation --config config/sources.yaml --source homeassistant --history
 
 graph:
-  # memory writes .jarvis/graph.json; neo4j uses docker compose Bolt
+  # memory writes .jarvis/graph.json (flock-protected, revisioned).
+  # neo4j / memgraph are the authoritative system of record: atomic revisioned commits,
+  # delta hydration from a validated local cache, and in-database impact queries.
   backend: memory
   path: .jarvis/graph.json
   # backend: neo4j
   # uri: bolt://localhost:7687
   # user: neo4j
   # password: ${NEO4J_PASSWORD}
+  # backend: memgraph          # docker compose --profile memgraph up -d memgraph
+  # uri: bolt://localhost:7688
+  # user: ""                   # Memgraph runs without auth by default
+  # password: ${MEMGRAPH_PASSWORD}
+  # cache_path: .jarvis/cache  # delta-hydration cache, keyed by backend + graph_id
+  # tombstone_retain: 30       # days; caches older than the pruned floor do a full reload
 
 network:
   home_cidrs:
@@ -161,3 +169,24 @@ sources:
     # token: ${NODERED_TOKEN}
     # username: ${NODERED_USER}
     # password: ${NODERED_PASSWORD}
+
+  # Fragment 5: data domain. Read-only: no file listings, contents, or settings changes.
+  synology:
+    enabled: true
+    instance: home-nas
+    dump_path: tests/fixtures/data/synology_dump.json
+    # Live mode: a dedicated read-only DSM user. Only login/logout and list/get/info calls
+    # on the allowlist ever leave JARVIS; passwords, OTP secrets, and share keys are never stored.
+    # url: ${SYNOLOGY_URL}
+    # user: ${SYNOLOGY_USER}
+    # password: ${SYNOLOGY_PASSWORD}
+    # verify: true
+    # ca_file: /path/to/lan-ca.pem
+
+  restic:
+    enabled: true
+    instance: laptops
+    # Output of `restic snapshots --json` (JARVIS never runs restic or needs the repo password)
+    snapshots_path: tests/fixtures/data/restic_snapshots.json
+    repository: sftp:nas.local:/volume1/restic   # credentials in URLs are redacted
+    repository_host: nas.local                    # exact hostname of the machine holding the repo

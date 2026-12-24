@@ -1,12 +1,15 @@
-"""Optional JSON persistence for the in-memory store (local CLI without Neo4j)."""
+"""Lossless payload codec for the working set, plus JSON persistence for the memory backend."""
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from jarvis_oss.graph.models import (
     Account,
@@ -19,8 +22,13 @@ from jarvis_oss.graph.models import (
     AutomationEdge,
     AutomationHub,
     AutomationScore,
+    BackupJob,
     CommWith,
     ConflictPair,
+    DataEdge,
+    DataScore,
+    Dataset,
+    DataStore,
     Directory,
     EdgeFact,
     Entity,
@@ -56,8 +64,12 @@ def _parse_dt(value: str | None) -> datetime:
     return parse_event_time(value)
 
 
-def dump_store(store: InMemoryStore, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _opt_dt(value: str | None) -> datetime | None:
+    return parse_event_time(value) if value else None
+
+
+def store_to_payload(store: InMemoryStore) -> dict[str, Any]:
+    """Lossless, JSON-safe sections of the working set. The projection is built from these rows."""
     payload: dict[str, Any] = {
         "assets": [
             {
@@ -402,17 +414,172 @@ def dump_store(store: InMemoryStore, path: Path) -> None:
             }
             for s in store.automation_scores.values()
         ],
+        "data_stores": [
+            {
+                "key": s.key,
+                "source": s.source,
+                "instance": s.instance,
+                "name": s.name,
+                "kind": s.kind,
+                "host": s.host,
+                "encrypted": s.encrypted,
+                "last_seen": _dt(s.last_seen),
+                "stale": s.stale,
+                "meta": s.meta,
+            }
+            for s in store.data_stores.values()
+        ],
+        "datasets": [
+            {
+                "key": d.key,
+                "source": d.source,
+                "store_key": d.store_key,
+                "name": d.name,
+                "path": d.path,
+                "public": d.public,
+                "encrypted": d.encrypted,
+                "last_seen": _dt(d.last_seen),
+                "stale": d.stale,
+                "meta": d.meta,
+            }
+            for d in store.datasets.values()
+        ],
+        "backup_jobs": [
+            {
+                "key": j.key,
+                "source": j.source,
+                "instance": j.instance,
+                "name": j.name,
+                "host": j.host,
+                "paths": list(j.paths),
+                "status": j.status,
+                "last_success_at": _dt(j.last_success_at),
+                "last_snapshot_at": _dt(j.last_snapshot_at),
+                "first_snapshot_at": _dt(j.first_snapshot_at),
+                "snapshot_count": j.snapshot_count,
+                "last_seen": _dt(j.last_seen),
+                "stale": j.stale,
+                "meta": j.meta,
+            }
+            for j in store.backup_jobs.values()
+        ],
+        "data_edges": [
+            {
+                "kind": e.kind,
+                "src_key": e.src_key,
+                "dst_key": e.dst_key,
+                "source": e.source,
+                "observed_at": _dt(e.observed_at),
+                "stale": e.stale,
+                "meta": e.meta,
+            }
+            for e in store.data_edges.values()
+        ],
+        "data_scores": [
+            {
+                "asset_uid": s.asset_uid,
+                "score": s.score,
+                "reasons": s.reasons,
+                "computed_at": _dt(s.computed_at),
+            }
+            for s in store.data_scores.values()
+        ],
     }
+    return payload
+
+
+def dump_store(store: InMemoryStore, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = store_to_payload(store)
+    payload["revision"] = store.revision
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     os.replace(tmp, path)
 
 
 def load_store(path: Path) -> InMemoryStore:
-    store = InMemoryStore()
     if not path.exists():
-        return store
+        return InMemoryStore()
     payload = json.loads(path.read_text(encoding="utf-8"))
+    store = payload_to_store(payload)
+    store.revision = int(payload.get("revision") or 0)
+    return store
+
+
+def read_revision(path: Path) -> int:
+    if not path.exists():
+        return 0
+    try:
+        return int(json.loads(path.read_text(encoding="utf-8")).get("revision") or 0)
+    except (ValueError, OSError):
+        return 0
+
+
+@contextmanager
+def graph_lock(path: Path) -> Iterator[None]:
+    """Exclusive advisory lock so two CLI processes never interleave on one graph.json."""
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _payload_digest(store: InMemoryStore) -> str:
+    raw = json.dumps(store_to_payload(store), sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class FileGraphStore(InMemoryStore):
+    """Memory backend for one CLI process.
+
+    Holds the graph lock from open() until close(), so two processes never interleave, and
+    save() only writes when the on-disk revision still equals the revision it loaded.
+    """
+
+    @classmethod
+    def open(cls, path: Path) -> "FileGraphStore":
+        lock = graph_lock(path)
+        lock.__enter__()
+        try:
+            loaded = load_store(path)
+        except BaseException:
+            lock.__exit__(None, None, None)
+            raise
+        store = cls.__new__(cls)
+        store.__dict__.update(loaded.__dict__)
+        store._path = path
+        store._lock_cm = lock
+        store._base_rev = loaded.revision
+        store._digest = _payload_digest(loaded)
+        return store
+
+    def save(self) -> bool:
+        from jarvis_oss.graph.sync import StaleView
+
+        on_disk = read_revision(self._path)
+        if on_disk != self._base_rev:
+            raise StaleView(self._base_rev, on_disk)
+        digest = _payload_digest(self)
+        if digest == self._digest and self._path.exists():
+            return False
+        self.revision = self._base_rev + 1
+        dump_store(self, self._path)
+        self._base_rev = self.revision
+        self._digest = digest
+        return True
+
+    def close(self) -> None:
+        lock = self.__dict__.pop("_lock_cm", None)
+        if lock is not None:
+            lock.__exit__(None, None, None)
+
+
+def payload_to_store(payload: dict[str, Any]) -> InMemoryStore:
+    store = InMemoryStore()
     for row in payload.get("assets", []):
         store.assets[row["uid"]] = Asset(
             uid=row["uid"],
@@ -706,6 +873,67 @@ def load_store(path: Path) -> InMemoryStore:
         )
     for row in payload.get("automation_scores", []):
         store.automation_scores[row["asset_uid"]] = AutomationScore(
+            asset_uid=row["asset_uid"],
+            score=int(row["score"]),
+            reasons=list(row.get("reasons") or []),
+            computed_at=_parse_dt(row.get("computed_at")),
+        )
+    for row in payload.get("data_stores", []):
+        store.data_stores[row["key"]] = DataStore(
+            key=row["key"],
+            source=row["source"],
+            instance=row.get("instance") or "",
+            name=row.get("name"),
+            kind=row.get("kind") or "volume",
+            host=row.get("host"),
+            encrypted=row.get("encrypted"),
+            last_seen=_parse_dt(row.get("last_seen")),
+            stale=bool(row.get("stale")),
+            meta=row.get("meta") or {},
+        )
+    for row in payload.get("datasets", []):
+        store.datasets[row["key"]] = Dataset(
+            key=row["key"],
+            source=row["source"],
+            store_key=row.get("store_key"),
+            name=row.get("name"),
+            path=row.get("path"),
+            public=bool(row.get("public")),
+            encrypted=row.get("encrypted"),
+            last_seen=_parse_dt(row.get("last_seen")),
+            stale=bool(row.get("stale")),
+            meta=row.get("meta") or {},
+        )
+    for row in payload.get("backup_jobs", []):
+        store.backup_jobs[row["key"]] = BackupJob(
+            key=row["key"],
+            source=row["source"],
+            instance=row.get("instance") or "",
+            name=row.get("name"),
+            host=row.get("host"),
+            paths=list(row.get("paths") or []),
+            status=row.get("status") or "unknown",
+            last_success_at=_opt_dt(row.get("last_success_at")),
+            last_snapshot_at=_opt_dt(row.get("last_snapshot_at")),
+            first_snapshot_at=_opt_dt(row.get("first_snapshot_at")),
+            snapshot_count=int(row.get("snapshot_count") or 0),
+            last_seen=_parse_dt(row.get("last_seen")),
+            stale=bool(row.get("stale")),
+            meta=row.get("meta") or {},
+        )
+    for row in payload.get("data_edges", []):
+        edge = DataEdge(
+            kind=row["kind"],
+            src_key=row["src_key"],
+            dst_key=row["dst_key"],
+            source=row["source"],
+            observed_at=_parse_dt(row.get("observed_at")),
+            stale=bool(row.get("stale")),
+            meta=row.get("meta") or {},
+        )
+        store.data_edges[edge.key] = edge
+    for row in payload.get("data_scores", []):
+        store.data_scores[row["asset_uid"]] = DataScore(
             asset_uid=row["asset_uid"],
             score=int(row["score"]),
             reasons=list(row.get("reasons") or []),

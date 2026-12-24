@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from jarvis_oss.graph.models import AutomationScore, Entity, ensure_aware, utcnow
-from jarvis_oss.graph.store import GraphStore, InMemoryStore, Neo4jStore
+from jarvis_oss.graph.store import GraphStore, InMemoryStore, CypherStore
 
 UNAVAILABLE_AFTER = timedelta(hours=24)
 LOW_BATTERY_PCT = 15.0
@@ -19,7 +19,7 @@ _NUMBER = re.compile(r"^\s*(-?\d+(?:\.\d+)?)")
 
 
 def _mem(store: GraphStore) -> InMemoryStore:
-    if isinstance(store, Neo4jStore):
+    if isinstance(store, CypherStore):
         return store._memory
     return store  # type: ignore[return-value]
 

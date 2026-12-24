@@ -1,0 +1,91 @@
+{
+  "instance": "home-nas",
+  "observed_at": "2026-12-23T08:00:00Z",
+  "system": {
+    "hostname": "nas.local",
+    "model": "DS920+",
+    "serial": "2040PDN123456",
+    "firmware_ver": "DSM 7.2.1-69057 Update 5"
+  },
+  "network": [
+    {"id": "eth0", "mac": "AA:BB:CC:DD:EE:02", "ip": "192.168.1.20"}
+  ],
+  "volumes": [
+    {"volume_path": "/volume1", "display_name": "Volume 1", "fs_type": "btrfs", "status": "normal", "is_encrypted": false},
+    {"volume_path": "/volumeUSB1/usbshare", "display_name": "usbshare1", "fs_type": "ext4", "status": "normal", "is_encrypted": false}
+  ],
+  "users": [
+    {"name": "admin", "uid": 1024, "email": "", "expired": "now", "passwd": "NAS-ADMIN-PASSWORD-NEVER-STORED"},
+    {"name": "guest", "uid": 1025, "email": "", "expired": "normal"},
+    {"name": "rahul", "uid": 1026, "email": "rahul@example.com", "expired": "normal", "otp_enable": true, "otp_secret": "NAS-OTP-SECRET-NEVER-STORED"},
+    {"name": "priya", "uid": 1027, "email": "priya@example.com", "expired": "normal"},
+    {"name": "olduser", "uid": 1028, "email": "olduser@example.com", "expired": "now"}
+  ],
+  "groups": [
+    {"name": "administrators", "gid": 101, "members": ["admin", "rahul"]},
+    {"name": "family", "gid": 65537, "members": ["rahul", "priya"]}
+  ],
+  "shares": [
+    {
+      "name": "photos",
+      "vol_path": "/volume1",
+      "desc": "Family photos",
+      "encryption": 0,
+      "permissions": [
+        {"name": "family", "user_group_type": "local_group", "is_readonly": true, "is_writable": false, "is_deny": false},
+        {"name": "rahul", "user_group_type": "local_user", "is_readonly": false, "is_writable": true, "is_deny": false}
+      ]
+    },
+    {
+      "name": "finance",
+      "vol_path": "/volume1",
+      "desc": "Tax returns",
+      "encryption": 1,
+      "enc_passwd": "SHARE-KEY-NEVER-STORED",
+      "permissions": [
+        {"name": "rahul", "user_group_type": "local_user", "is_readonly": false, "is_writable": true, "is_deny": false},
+        {"name": "olduser", "user_group_type": "local_user", "is_readonly": true, "is_writable": false, "is_deny": false},
+        {"name": "priya", "user_group_type": "local_user", "is_readonly": false, "is_writable": false, "is_deny": true}
+      ]
+    },
+    {
+      "name": "public",
+      "vol_path": "/volume1",
+      "desc": "Guest drop box",
+      "encryption": 0,
+      "permissions": [
+        {"name": "guest", "user_group_type": "local_user", "is_readonly": true, "is_writable": false, "is_deny": false}
+      ]
+    },
+    {
+      "name": "restic",
+      "vol_path": "/volume1",
+      "desc": "restic repository for laptops",
+      "encryption": 0,
+      "files": ["config", "keys/abcd", "data/00/0011"],
+      "permissions": [
+        {"name": "rahul", "user_group_type": "local_user", "is_readonly": false, "is_writable": true, "is_deny": false}
+      ]
+    }
+  ],
+  "backup_tasks": [
+    {
+      "task_id": 3,
+      "name": "photos-to-c2",
+      "last_bkp_result": "done",
+      "last_bkp_time": "2026-12-22T03:00:00Z",
+      "last_bkp_success_time": "2026-12-22T03:00:00Z",
+      "source": {"shares": ["photos"]},
+      "target": {"type": "cloud", "name": "Synology C2 Storage", "host": "c2.synology.com", "password": "C2-TARGET-PASSWORD-NEVER-STORED"}
+    },
+    {
+      "task_id": 4,
+      "name": "finance-to-usb",
+      "last_bkp_result": "failed",
+      "last_bkp_time": "2026-12-22T03:30:00Z",
+      "last_bkp_success_time": "2026-12-01T03:30:00Z",
+      "source": {"shares": ["finance"]},
+      "target": {"type": "local", "name": "usbshare1", "volume_path": "/volumeUSB1/usbshare"}
+    }
+  ]
+}

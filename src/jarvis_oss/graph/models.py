@@ -610,6 +610,9 @@ class IdentityObservation:
     federated_links: list[FederatedLinkRef] = field(default_factory=list)
     granted_apps: list[IdentityAppRef] = field(default_factory=list)
     directory_apps: list[IdentityAppRef] = field(default_factory=list)
+    # "any": Fragment 3 email resolution. "verified_only": join only a Person whose email an
+    # IdP verified; never create an email Person (sources whose email is free text).
+    email_join: str = "any"
 
     @property
     def directory_key(self) -> str:
@@ -826,4 +829,146 @@ class AutomationChangeSet:
     pruned_state_changes: list[str] = field(default_factory=list)
     applied: list[AppliedRecord] = field(default_factory=list)
     scores: list[AutomationScore] = field(default_factory=list)
+    touched_asset_uids: set[str] = field(default_factory=set)
+
+
+# Fragment 5: Data domain models
+
+
+@dataclass
+class DataStore:
+    key: str  # {source}:{instance}:{volume_or_repo}
+    source: str
+    instance: str
+    name: str | None = None
+    kind: str = "volume"  # volume | repository
+    host: str | None = None  # literal hostname used for the exact-hostname HOSTED_BY join
+    encrypted: bool | None = None
+    last_seen: datetime = field(default_factory=utcnow)
+    stale: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Dataset:
+    key: str  # {source}:{instance}:{share}
+    source: str
+    store_key: str | None = None
+    name: str | None = None
+    path: str | None = None  # top-level path only
+    public: bool = False
+    encrypted: bool | None = None
+    last_seen: datetime = field(default_factory=utcnow)
+    stale: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class BackupJob:
+    key: str  # {source}:{instance}:{job_id}
+    source: str
+    instance: str
+    name: str | None = None
+    host: str | None = None
+    paths: list[str] = field(default_factory=list)
+    status: str = "unknown"  # ok | failed | unknown
+    last_success_at: datetime | None = None
+    last_snapshot_at: datetime | None = None
+    first_snapshot_at: datetime | None = None
+    snapshot_count: int = 0
+    last_seen: datetime = field(default_factory=utcnow)
+    stale: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class DataEdge:
+    kind: str  # STORED_ON | HOSTED_BY | BACKS_UP | WRITES_TO | CAN_READ | CAN_WRITE
+    src_key: str
+    dst_key: str
+    source: str
+    observed_at: datetime
+    stale: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def key(self) -> tuple[str, str, str, str]:
+        return (self.kind, self.src_key, self.dst_key, self.source)
+
+
+@dataclass
+class DataScore:
+    asset_uid: str
+    score: int
+    reasons: list[str]
+    computed_at: datetime
+
+
+@dataclass
+class PrincipalRef:
+    kind: str  # user | group | public
+    principal_id: str
+
+
+@dataclass
+class DataStoreRef:
+    store_id: str
+    name: str | None = None
+    kind: str = "volume"
+    encrypted: bool | None = None
+    host: str | None = None  # literal hostname; joined to an Asset only on an exact match
+    local: bool = False  # physically on the snapshot's own device (NAS volume, attached USB target)
+
+
+@dataclass
+class DatasetRef:
+    dataset_id: str
+    name: str | None = None
+    store_id: str | None = None
+    path: str | None = None
+    public: bool = False
+    encrypted: bool | None = None
+    readers: list[PrincipalRef] = field(default_factory=list)
+    writers: list[PrincipalRef] = field(default_factory=list)
+
+
+@dataclass
+class BackupJobRef:
+    job_id: str
+    name: str | None = None
+    host: str | None = None  # hostname of the machine being backed up
+    paths: list[str] = field(default_factory=list)
+    dataset_ids: list[str] = field(default_factory=list)  # local datasets this job backs up
+    store_id: str | None = None  # repository DataStore it writes to
+    status: str = "unknown"
+    last_success_at: datetime | None = None
+    last_snapshot_at: datetime | None = None
+    first_snapshot_at: datetime | None = None
+    snapshot_count: int = 0
+
+
+@dataclass
+class DataSnapshot:
+    """One read-only sync of a data source. The host is a Fragment 1 observation."""
+
+    source: str
+    instance: str
+    observed_at: datetime = field(default_factory=utcnow)
+    host_observation: Observation | None = None
+    identities: list[IdentityObservation] = field(default_factory=list)
+    stores: list[DataStoreRef] = field(default_factory=list)
+    datasets: list[DatasetRef] = field(default_factory=list)
+    jobs: list[BackupJobRef] = field(default_factory=list)
+
+    def key(self, local_id: str) -> str:
+        return f"{self.source}:{self.instance}:{local_id}"
+
+
+@dataclass
+class DataChangeSet:
+    stores: list[DataStore] = field(default_factory=list)
+    datasets: list[Dataset] = field(default_factory=list)
+    jobs: list[BackupJob] = field(default_factory=list)
+    edges: list[DataEdge] = field(default_factory=list)
+    scores: list[DataScore] = field(default_factory=list)
     touched_asset_uids: set[str] = field(default_factory=set)

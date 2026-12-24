@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from collections import defaultdict
@@ -17,16 +18,32 @@ from jarvis_oss.graph.automation_merge import (
     apply_state_history,
     history_since,
 )
+from jarvis_oss.graph.data_merge import apply_data_snapshot
+from jarvis_oss.graph.data_risk import backup_is_fresh, principals_with_access
 from jarvis_oss.graph.identity_merge import apply_identity_observations
+from jarvis_oss.graph.impact import BASES, GROUP_TITLES, SCENARIOS, impact
 from jarvis_oss.graph.ingest import ingest_records
 from jarvis_oss.graph.merge import apply_observations
 from jarvis_oss.graph.models import DEFAULT_HISTORY_DOMAINS, Assertion, IngestCheckpoint, normalize_key, utcnow
-from jarvis_oss.graph.persist import dump_store, load_store
-from jarvis_oss.graph.store import GraphStore, InMemoryStore, Neo4jStore
+from jarvis_oss.graph.ontology import DOMAINS, NODES, TRAVERSABLE
+from jarvis_oss.graph.persist import FileGraphStore, dump_store, graph_lock, read_revision
+from jarvis_oss.graph.projection import hydrate, project
+from jarvis_oss.graph.query import engine_for, public_props
+from jarvis_oss.graph.sync import cache_path, read_cache
+from jarvis_oss.graph.store import (
+    CypherStore,
+    GraphStore,
+    InMemoryStore,
+    MemgraphStore,
+    Neo4jStore,
+    working_memory,
+)
 from jarvis_oss.sources.registry import (
     automation_registry,
     build_automation_source,
+    build_data_source,
     build_identity_source,
+    data_registry,
     build_source,
     build_visibility_source,
     identity_registry,
@@ -39,22 +56,51 @@ def _memory_path(graph: dict) -> Path:
     return Path(graph.get("path") or os.environ.get("JARVIS_GRAPH_PATH") or ".jarvis/graph.json")
 
 
-def build_store(graph: dict) -> GraphStore:
-    backend = (graph.get("backend") or os.environ.get("JARVIS_GRAPH_BACKEND") or "memory").lower()
+def graph_backend(graph: dict) -> str:
+    return (graph.get("backend") or os.environ.get("JARVIS_GRAPH_BACKEND") or "memory").lower()
+
+
+def _cypher_kwargs(graph: dict) -> dict:
+    return {
+        "cache_dir": graph.get("cache_path") or os.environ.get("JARVIS_GRAPH_CACHE") or ".jarvis/cache",
+        "tombstone_retain": timedelta(days=float(graph.get("tombstone_retain") or 30)),
+    }
+
+
+def build_store(graph: dict, backend: str | None = None) -> GraphStore:
+    backend = backend or graph_backend(graph)
     if backend == "neo4j":
-        store = Neo4jStore(
+        store: CypherStore = Neo4jStore(
             uri=graph.get("uri") or os.environ.get("NEO4J_URI", "bolt://localhost:7687"),
             user=graph.get("user") or os.environ.get("NEO4J_USER", "neo4j"),
             password=graph.get("password") or os.environ.get("NEO4J_PASSWORD", "jarvis-dev"),
+            **_cypher_kwargs(graph),
         )
+    elif backend == "memgraph":
+        store = MemgraphStore(
+            uri=graph.get("uri") or os.environ.get("MEMGRAPH_URI", "bolt://localhost:7688"),
+            user=graph.get("user") or os.environ.get("MEMGRAPH_USER", ""),
+            password=graph.get("password") or os.environ.get("MEMGRAPH_PASSWORD", ""),
+            **_cypher_kwargs(graph),
+        )
+    elif backend == "memory":
+        return FileGraphStore.open(_memory_path(graph))
+    else:
+        raise ValueError(f"unknown graph backend: {backend}")
+    try:
         store.ensure_schema()
-        store.load_from_neo4j()
-        return store
-    return load_store(_memory_path(graph))
+    except BaseException:
+        store.close()
+        raise
+    return store
 
 
 def save_store(store: GraphStore, graph: dict) -> None:
-    if isinstance(store, InMemoryStore):
+    if isinstance(store, FileGraphStore):
+        store.save()
+    elif isinstance(store, CypherStore):
+        store.persist_cache()
+    elif isinstance(store, InMemoryStore):
         dump_store(store, _memory_path(graph))
 
 
@@ -110,7 +156,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
             print(f"error ({name}): {exc}", file=sys.stderr)
             store.close()
             return 1
-        apply_observations(store, observations)
+        store.run_atomic(lambda: apply_observations(store, observations))
         print(f"{name}: {len(observations)} observation(s)")
 
     save_store(store, graph)
@@ -175,11 +221,7 @@ def cmd_observe(args: argparse.Namespace) -> int:
             store.close()
             return 1
         stats = ingest_records(store, records, network)
-        ckpt = _checkpoint_for(name, cfg)
-        if isinstance(store, Neo4jStore):
-            store.put_checkpoint(ckpt)
-        else:
-            store.put_checkpoint(ckpt)
+        store.put_checkpoint(_checkpoint_for(name, cfg))
         print(f"{name}: {stats['applied']} applied, {stats['skipped']} skipped")
 
     save_store(store, graph)
@@ -240,7 +282,7 @@ def format_asset_tree(store: GraphStore, uid: str) -> str:
             name = edge.meta.get("name") or edge.target_key
             lines.append(f"    - {name} ({edge.source})")
 
-        mem = store._memory if isinstance(store, Neo4jStore) else store
+        mem = working_memory(store)
         id_lines: list[str] = []
         seen_people: set[str] = set()
         for edge in people:
@@ -323,8 +365,9 @@ def format_asset_tree(store: GraphStore, uid: str) -> str:
         if historical:
             lines.append(f"  Historical signals: {historical}")
 
-    mem = store._memory if isinstance(store, Neo4jStore) else store
+    mem = working_memory(store)
     lines.extend(format_automation_section(mem, resolved))
+    lines.extend(format_data_section(mem, resolved))
 
     if risk:
         lines.append(f"  Risk Score: {risk.score} ({', '.join(risk.reasons) or 'none'})")
@@ -412,8 +455,53 @@ def format_automation_section(mem: InMemoryStore, uid: str) -> list[str]:
     return lines
 
 
+def _backup_line(job, now) -> str:
+    fresh = backup_is_fresh(job, now)
+    last = job.last_success_at.isoformat() if job.last_success_at else "never"
+    tag = "fresh" if fresh else "NOT fresh"
+    return f"{job.name or job.key} ({job.source}) status={job.status} last_success={last} [{tag}]"
+
+
+def format_data_section(mem: InMemoryStore, uid: str) -> list[str]:
+    hosted = mem.datasets_hosted_on(uid)
+    backups = [j for j in mem.backups_of(uid) if not j.stale]
+    score = mem.data_score_for(uid)
+    stores = sorted(
+        {e.src_key for e in mem.data_edges_for(kind="HOSTED_BY") if mem.resolve_uid(e.dst_key) == uid}
+    )
+    if not hosted and not backups and not score and not stores:
+        return []
+    now = utcnow()
+    lines = ["  Data:"]
+    for key in stores:
+        store = mem.data_stores.get(key)
+        if store is None or store.stale:
+            continue
+        enc = " encrypted" if store.encrypted else ""
+        lines.append(f"    - Store: {store.name or key} ({store.kind}{enc}, {store.source})")
+    if hosted:
+        lines.append("    - Datasets:")
+        for dataset in hosted:
+            tags = [t for t, on in (("public", dataset.public), ("encrypted", dataset.encrypted)) if on]
+            access = principals_with_access(mem, dataset.key)
+            suffix = f" [{', '.join(tags)}]" if tags else ""
+            lines.append(f"      - {dataset.name or dataset.key}{suffix} accounts_with_access={len(access)}")
+            for edge in mem.data_edges_for(kind="BACKS_UP", dst_key=dataset.key):
+                job = mem.backup_jobs.get(edge.src_key)
+                if job and not job.stale:
+                    lines.append(f"        backup: {_backup_line(job, now)}")
+    lines.append("    - Backups:")
+    if not backups:
+        lines.append("      - none")
+    for job in backups:
+        lines.append(f"      - {_backup_line(job, now)}")
+    if score:
+        lines.append(f"  Data Score: {score.score} ({', '.join(score.reasons) or 'none'})")
+    return lines
+
+
 def format_rule(store: GraphStore, key: str) -> str:
-    mem = store._memory if isinstance(store, Neo4jStore) else store
+    mem = working_memory(store)
     auto = mem.automations.get(key)
     if auto is None:
         return f"automation not found: {key}"
@@ -481,7 +569,7 @@ def cmd_automation(args: argparse.Namespace) -> int:
         try:
             snapshot = source.snapshot()
             now = source.reference_time() or utcnow()
-            apply_automation_snapshot(store, snapshot, now=now)
+            store.run_atomic(lambda: apply_automation_snapshot(store, snapshot, now=now))
             print(
                 f"{name}: {len(snapshot.devices)} device(s), {len(snapshot.entities)} entities, "
                 f"{len(snapshot.automations)} automation(s)"
@@ -497,16 +585,18 @@ def cmd_automation(args: argparse.Namespace) -> int:
                     lookback=network.lookback,
                 )
                 records = source.history(since, now)
-                stats = apply_state_history(
-                    store,
-                    records,
-                    source=name,
-                    instance=source.instance,
-                    now=now,
-                    retain=timedelta(days=float(opts.get("history_retain") or 7)),
-                    max_per_entity=int(opts.get("history_max_per_entity") or DEFAULT_HISTORY_MAX_PER_ENTITY),
-                    domains=opts.get("history_domains") or DEFAULT_HISTORY_DOMAINS,
-                    include_presence=source.include_presence,
+                stats = store.run_atomic(
+                    lambda: apply_state_history(
+                        store,
+                        records,
+                        source=name,
+                        instance=source.instance,
+                        now=now,
+                        retain=timedelta(days=float(opts.get("history_retain") or 7)),
+                        max_per_entity=int(opts.get("history_max_per_entity") or DEFAULT_HISTORY_MAX_PER_ENTITY),
+                        domains=opts.get("history_domains") or DEFAULT_HISTORY_DOMAINS,
+                        include_presence=source.include_presence,
+                    )
                 )
                 print(
                     f"{name}: history {stats['applied']} applied, {stats['skipped']} skipped, "
@@ -528,7 +618,7 @@ def cmd_automations(args: argparse.Namespace) -> int:
     configs = load_sources_config(config_path) if config_path.exists() else {}
     graph = graph_settings(configs) if configs else {}
     store = build_store(graph)
-    mem = store._memory if isinstance(store, Neo4jStore) else store
+    mem = working_memory(store)
     for auto in sorted(mem.automations.values(), key=lambda a: a.key):
         flags = []
         if not auto.enabled:
@@ -556,7 +646,7 @@ def cmd_areas(args: argparse.Namespace) -> int:
     configs = load_sources_config(config_path) if config_path.exists() else {}
     graph = graph_settings(configs) if configs else {}
     store = build_store(graph)
-    mem = store._memory if isinstance(store, Neo4jStore) else store
+    mem = working_memory(store)
     by_hub: dict[str, list] = defaultdict(list)
     for area in mem.areas.values():
         by_hub[area.hub_key].append(area)
@@ -626,7 +716,7 @@ def cmd_identify(args: argparse.Namespace) -> int:
             print(f"error ({name}): {exc}", file=sys.stderr)
             store.close()
             return 1
-        apply_identity_observations(store, observations)
+        store.run_atomic(lambda: apply_identity_observations(store, observations))
         print(f"{name}: {len(observations)} account(s)")
 
     save_store(store, graph)
@@ -636,7 +726,7 @@ def cmd_identify(args: argparse.Namespace) -> int:
 
 
 def format_person_tree(store: GraphStore, key: str) -> str:
-    mem = store._memory if isinstance(store, Neo4jStore) else store
+    mem = working_memory(store)
     mem.hydrate_people_from_edges()
     resolved = mem.resolve_person_key(key)
     person = mem.get_person(key)
@@ -676,6 +766,29 @@ def format_person_tree(store: GraphStore, key: str) -> str:
             asset = mem.get_asset(uid)
             label = asset.display_name if asset and asset.display_name else uid
             lines.append(f"    - {label} ({uid})")
+
+    share_lines: list[str] = []
+    for acct in sorted(accounts, key=lambda a: a.key):
+        if acct.stale:
+            continue
+        direct = [(e, None) for e in mem.data_edges_for(src_key=acct.key) if e.kind in ("CAN_READ", "CAN_WRITE")]
+        via = [
+            (e, grp.dst_key)
+            for grp in mem.identity_edges_for(src_key=acct.key, kind="MEMBER_OF", include_stale=False)
+            for e in mem.data_edges_for(src_key=grp.dst_key)
+            if e.kind in ("CAN_READ", "CAN_WRITE")
+        ]
+        grants: dict[tuple[str, str | None], set[str]] = defaultdict(set)
+        for edge, group in direct + via:
+            grants[(edge.dst_key, group)].add("write" if edge.kind == "CAN_WRITE" else "read")
+        for (dataset_key, group), kinds in sorted(grants.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
+            dataset = mem.datasets.get(dataset_key)
+            label = dataset.name if dataset and dataset.name else dataset_key
+            access = "read/write" if "write" in kinds else "read"
+            via_text = f" via group {group}" if group else ""
+            share_lines.append(f"    - {label} ({access}) as {acct.key}{via_text}")
+    lines.append("  Share access:")
+    lines.extend(share_lines or ["    - none"])
 
     score = mem.identity_score_for(resolved)
     if score:
@@ -738,7 +851,7 @@ def cmd_signals(args: argparse.Namespace) -> int:
     configs = load_sources_config(config_path) if config_path.exists() else {}
     graph = graph_settings(configs) if configs else {}
     store = build_store(graph)
-    mem = store._memory if isinstance(store, Neo4jStore) else store
+    mem = working_memory(store)
     signals = list(mem.signals.values())
     if not args.all:
         signals = [s for s in signals if s.status == "open"]
@@ -753,6 +866,325 @@ def cmd_signals(args: argparse.Namespace) -> int:
                 print(f"  occurrence {occ.uid} status={occ.status} at={occ.observed_at.isoformat()}")
     store.close()
     return 0
+
+
+def _open(args: argparse.Namespace) -> tuple[dict, dict, GraphStore]:
+    config_path = Path(args.config)
+    configs = load_sources_config(config_path) if config_path.exists() else {}
+    graph = graph_settings(configs) if configs else {}
+    return configs, graph, build_store(graph)
+
+
+def cmd_data(args: argparse.Namespace) -> int:
+    configs, graph, store = _open(args)
+    if args.all:
+        names = [n for n in data_registry if configs.get(n) and configs[n].enabled] or list(data_registry)
+    elif args.source:
+        names = [args.source]
+    else:
+        print("specify --source or --all", file=sys.stderr)
+        store.close()
+        return 2
+    for name in names:
+        cfg = configs.get(name)
+        if cfg and not cfg.enabled and not args.source:
+            continue
+        if cfg is None:
+            from jarvis_oss.sources.base import SourceConfig
+
+            cfg = SourceConfig(name=name)
+        source = build_data_source(name, cfg)
+        try:
+            snapshot = source.snapshot()
+        except (RuntimeError, ValueError, FileNotFoundError, KeyError) as exc:
+            print(f"error ({name}): {exc}", file=sys.stderr)
+            store.close()
+            return 1
+        store.run_atomic(lambda: apply_data_snapshot(store, snapshot))
+        print(
+            f"{name}: {len(snapshot.stores)} store(s), {len(snapshot.datasets)} dataset(s), "
+            f"{len(snapshot.jobs)} backup job(s), {len(snapshot.identities)} account(s)"
+        )
+    save_store(store, graph)
+    print(f"datasets in graph: {sum(1 for d in working_memory(store).datasets.values() if not d.stale)}")
+    store.close()
+    return 0
+
+
+def cmd_datasets(args: argparse.Namespace) -> int:
+    _, _, store = _open(args)
+    mem = working_memory(store)
+    for dataset in sorted(mem.datasets.values(), key=lambda d: d.key):
+        if dataset.stale and not args.all:
+            continue
+        hosts = sorted(
+            {
+                mem.resolve_uid(e.dst_key)
+                for e in mem.data_edges_for(kind="HOSTED_BY", src_key=dataset.store_key or "")
+            }
+        )
+        host_names = [(mem.get_asset(h).display_name if mem.get_asset(h) else None) or h for h in hosts]
+        tags = [t for t, on in (("public", dataset.public), ("encrypted", dataset.encrypted), ("stale", dataset.stale)) if on]
+        print(
+            f"{dataset.key}\t{dataset.name or ''}\thost={','.join(host_names) or '-'}\t"
+            f"accounts={len(principals_with_access(mem, dataset.key))}" + (f"\t[{', '.join(tags)}]" if tags else "")
+        )
+    store.close()
+    return 0
+
+
+def cmd_backups(args: argparse.Namespace) -> int:
+    _, _, store = _open(args)
+    mem = working_memory(store)
+    now = utcnow()
+    for job in sorted(mem.backup_jobs.values(), key=lambda j: j.key):
+        if job.stale and not args.all:
+            continue
+        targets = []
+        for edge in mem.data_edges_for(kind="BACKS_UP", src_key=job.key):
+            asset = mem.get_asset(edge.dst_key)
+            dataset = mem.datasets.get(edge.dst_key)
+            targets.append((asset.display_name if asset else None) or (dataset.name if dataset else None) or edge.dst_key)
+        print(f"{job.key}\t{_backup_line(job, now)}\tcovers={','.join(sorted(targets)) or '-'}")
+    store.close()
+    return 0
+
+
+def _print_report(report) -> None:
+    print(f"{report.scenario}: {report.subject_name} ({report.subject})  revision={report.revision}")
+    for note in report.notes:
+        print(f"  note: {note}")
+    counts = report.counts()
+    for basis in ("verified", "derived", "inferred"):
+        group = report.group(basis)
+        print(f"{GROUP_TITLES[basis]} ({counts[basis]}):")
+        if not group:
+            print("  - none")
+        for finding in group:
+            tags = f"  [{', '.join(finding.flags)}]" if finding.flags else ""
+            print(f"  - {finding.claim}{tags}")
+            if finding.rules:
+                print(f"      rules: {', '.join(finding.rules)}")
+            for assumption in finding.assumptions:
+                print(f"      assumes: {assumption}")
+            for mitigation in finding.mitigations:
+                print(f"      mitigation: {mitigation}")
+            if finding.weakest_link:
+                print(f"      weakest link: {finding.weakest_link}")
+            for step in finding.path:
+                when = f" @ {step.observed_at}" if step.observed_at else ""
+                src = f" ({step.source})" if step.source else ""
+                print(f"      | {step.kind} {step.src} -> {step.dst} [{step.evidence}]{src}{when}")
+
+
+def cmd_impact(args: argparse.Namespace) -> int:
+    _, _, store = _open(args)
+    try:
+        engine = engine_for(store, prefer="memory" if args.engine == "memory" else None)
+        report = impact(
+            engine,
+            args.scenario,
+            args.key,
+            include_stale=args.include_stale,
+            backup_fresh=timedelta(days=float(args.backup_fresh)),
+            bases=args.basis or None,
+        )
+    except LookupError as exc:
+        print(str(exc), file=sys.stderr)
+        store.close()
+        return 1
+    if args.json:
+        print(json.dumps(report.to_json(), indent=2, default=str))
+    else:
+        _print_report(report)
+    store.close()
+    return 0
+
+
+def _print_subgraph(sg) -> None:
+    for node in sorted(sg.nodes.values(), key=lambda n: n.id):
+        name = node.props.get("display_name") or node.props.get("name") or ""
+        print(f"node {node.id}\t{node.domain or '-'}\t{name}")
+    for edge in sorted(sg.edges.values(), key=lambda e: e.ident):
+        stale = " [stale]" if edge.stale else ""
+        print(f"edge {edge.src} -[{edge.kind} {edge.evidence}]-> {edge.dst} ({edge.source}){stale}")
+
+
+def cmd_neighbors(args: argparse.Namespace) -> int:
+    _, _, store = _open(args)
+    engine = engine_for(store, prefer="memory" if args.engine == "memory" else None)
+    sg = engine.neighbors(args.key, depth=args.depth, rels=args.rels or None, include_stale=args.include_stale)
+    if args.json:
+        print(json.dumps(sg.to_json(), indent=2, default=str))
+    else:
+        _print_subgraph(sg)
+    store.close()
+    return 0 if sg.nodes else 1
+
+
+def cmd_paths(args: argparse.Namespace) -> int:
+    _, _, store = _open(args)
+    engine = engine_for(store, prefer="memory" if args.engine == "memory" else None)
+    result = engine.paths(args.src, args.dst, max_hops=args.max_hops, include_stale=args.include_stale)
+    if args.json:
+        print(json.dumps(result.to_json(), indent=2, default=str))
+    else:
+        if not result.paths:
+            print("no path")
+        starts = set(engine.resolve(args.src))
+        for i, path in enumerate(result.paths, 1):
+            node = path[0].src if path[0].src in starts else path[0].dst
+            chain = node
+            for edge in path:
+                node = edge.other(node)
+                chain += f" -[{edge.kind} {edge.evidence}]- {node}"
+            print(f"{i}: {chain}")
+    store.close()
+    return 0 if result.paths else 1
+
+
+def _graph_counts(store: GraphStore) -> tuple[dict[str, int], dict[str, int]]:
+    proj = store.projection if isinstance(store, CypherStore) else project(working_memory(store))
+    labels: dict[str, int] = defaultdict(int)
+    rels: dict[str, int] = defaultdict(int)
+    for nid in proj.nodes:
+        labels[nid.split("|", 1)[0]] += 1
+    for props in proj.rels.values():
+        rels[props["_type"]] += 1
+    return dict(labels), dict(rels)
+
+
+def cmd_graph(args: argparse.Namespace) -> int:
+    configs, graph, store = _open(args)
+    try:
+        return _GRAPH_ACTIONS[args.action](args, graph, store)
+    finally:
+        store.close()
+
+
+def _graph_stats(args, graph, store) -> int:
+    labels, rels = _graph_counts(store)
+    backend = store.backend if isinstance(store, CypherStore) else "memory"
+    print(f"backend: {backend}")
+    print(f"revision: {store.revision}")
+    if isinstance(store, CypherStore):
+        print(f"graph_id: {store.graph_id}")
+        print(f"load: {store.last_load} ({store.last_load_reason})")
+        cache = store._cache_dir and cache_path(store._cache_dir, store.backend, store.graph_id or "")
+        cached = read_cache(cache) if cache else None
+        print(f"cache: {cache} revision={cached.revision if cached else '-'}")
+    by_domain: dict[str, int] = defaultdict(int)
+    for label, count in labels.items():
+        spec = NODES.get(label)
+        by_domain[(spec.domain if spec and not spec.internal else None) or "internal"] += count
+    print("domains:")
+    for domain in [*DOMAINS, "internal"]:
+        if by_domain.get(domain):
+            print(f"  {domain}: {by_domain[domain]}")
+    print("labels:")
+    for label in sorted(labels):
+        print(f"  {label}: {labels[label]}")
+    print("relationships:")
+    for type_ in sorted(rels):
+        print(f"  {type_}: {rels[type_]}")
+    return 0
+
+
+def _graph_verify(args, graph, store) -> int:
+    if not isinstance(store, CypherStore):
+        mem = working_memory(store)
+        proj = project(mem)
+        ok = project(hydrate(proj)).nodes == proj.nodes and project(hydrate(proj)).rels == proj.rels
+        print(f"memory backend revision {store.revision}: round-trip {'ok' if ok else 'MISMATCH'}")
+        return 0 if ok else 1
+    problems = store.verify()
+    if problems and args.repair:
+        print(f"{len(problems)} mismatch(es); forcing a full reload")
+        store._poisoned = True
+        store.load()
+        problems = store.verify()
+    if problems:
+        for line in problems:
+            print(f"MISMATCH {line}")
+        return 1
+    print(f"ok: revision {store.revision}, memory matches the database ({store.last_load})")
+    return 0
+
+
+def _graph_export(args, graph, store) -> int:
+    if args.format != "jsonl":
+        print("only --format jsonl is supported", file=sys.stderr)
+        return 2
+    proj = store.projection if isinstance(store, CypherStore) else project(working_memory(store))
+    out = open(args.out, "w", encoding="utf-8") if args.out else sys.stdout
+    try:
+        for nid in sorted(proj.nodes):
+            label, key = nid.split("|", 1)
+            spec = NODES[label]
+            if spec.internal:
+                continue
+            row = {"type": "node", "id": nid, "label": label, "domain": spec.domain, "key": key,
+                   "props": public_props(label, proj.nodes[nid])}
+            out.write(json.dumps(row, default=str) + "\n")
+        for ident in sorted(proj.rels):
+            props = proj.rels[ident]
+            if props["_type"] not in TRAVERSABLE:
+                continue
+            row = {"type": "edge", "kind": props["_type"], "src": props["_src"], "dst": props["_dst"],
+                   "source": props.get("source"), "observed_at": props.get("observed_at"),
+                   "stale": bool(props.get("stale", False)), "evidence": props.get("evidence")}
+            out.write(json.dumps(row, default=str) + "\n")
+    finally:
+        if args.out:
+            out.close()
+    return 0
+
+
+def _graph_migrate(args, graph, store) -> int:
+    source_backend = store.backend if isinstance(store, CypherStore) else "memory"
+    if args.to == source_backend:
+        print(f"already on {args.to}", file=sys.stderr)
+        return 2
+    proj = (store.projection if isinstance(store, CypherStore) else project(working_memory(store))).copy()
+    if args.to == "memory":
+        path = Path(args.path) if args.path else _memory_path(graph)
+        if path.exists() and not args.force:
+            print(f"{path} already exists; pass --force to replace it", file=sys.stderr)
+            return 2
+        target_mem = hydrate(proj)
+        with graph_lock(path):
+            target_mem.revision = read_revision(path) + 1
+            dump_store(target_mem, path)
+        print(f"migrated {len(proj.nodes)} nodes / {len(proj.rels)} relationships to {path}")
+        return 0
+    target_graph = {k: v for k, v in graph.items() if k in ("cache_path", "tombstone_retain")}
+    if args.uri:
+        target_graph["uri"] = args.uri
+    target = build_store(target_graph, backend=args.to)
+    try:
+        if target.projection.nodes and not args.force:
+            print(
+                f"{args.to} already holds {len(target.projection.nodes)} nodes; pass --force to replace them",
+                file=sys.stderr,
+            )
+            return 2
+        target.import_projection(proj)
+        problems = target.verify()
+        print(
+            f"migrated {len(proj.nodes)} nodes / {len(proj.rels)} relationships to {args.to} "
+            f"(graph_id {target.graph_id}, revision {target.revision}, verify {'ok' if not problems else problems})"
+        )
+        return 0 if not problems else 1
+    finally:
+        target.close()
+
+
+_GRAPH_ACTIONS = {
+    "stats": _graph_stats,
+    "verify": _graph_verify,
+    "export": _graph_export,
+    "migrate": _graph_migrate,
+}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -833,6 +1265,63 @@ def main(argv: list[str] | None = None) -> int:
 
     areas_cmd = sub.add_parser("areas", parents=[shared], help="list areas per automation hub")
     areas_cmd.set_defaults(func=cmd_areas)
+
+    data_cmd = sub.add_parser("data", parents=[shared], help="ingest data/backup sources (read-only) into the graph")
+    data_cmd.add_argument("--source", choices=sorted(data_registry), help="single data source")
+    data_cmd.add_argument("--all", action="store_true", help="all enabled data sources")
+    data_cmd.set_defaults(func=cmd_data)
+
+    datasets_cmd = sub.add_parser("datasets", parents=[shared], help="list datasets (shares, backed-up path sets)")
+    datasets_cmd.add_argument("--all", action="store_true", help="include stale datasets")
+    datasets_cmd.set_defaults(func=cmd_datasets)
+
+    backups_cmd = sub.add_parser("backups", parents=[shared], help="list backup jobs and freshness")
+    backups_cmd.add_argument("--all", action="store_true", help="include stale jobs")
+    backups_cmd.set_defaults(func=cmd_backups)
+
+    engine_help = "query engine: database (default for neo4j/memgraph) or the in-memory working set"
+    impact_cmd = sub.add_parser("impact", parents=[shared], help="impact scenario with verified/derived/inferred findings")
+    impact_cmd.add_argument("key", help="asset uid (stolen/compromised) or account key (account_takeover)")
+    impact_cmd.add_argument("--scenario", choices=SCENARIOS, required=True)
+    impact_cmd.add_argument("--basis", choices=BASES, action="append", help="only show these evidence classes")
+    impact_cmd.add_argument("--include-stale", action="store_true", help="follow stale edges (never verified)")
+    impact_cmd.add_argument("--backup-fresh", default=7, type=float, help="days a backup counts as recoverable")
+    impact_cmd.add_argument("--engine", choices=("auto", "memory"), default="auto", help=engine_help)
+    impact_cmd.add_argument("--json", action="store_true")
+    impact_cmd.set_defaults(func=cmd_impact)
+
+    neighbors_cmd = sub.add_parser("neighbors", parents=[shared], help="traversable neighborhood of a node")
+    neighbors_cmd.add_argument("key")
+    neighbors_cmd.add_argument("--depth", type=int, default=2, help="1-3 hops")
+    neighbors_cmd.add_argument("--rels", action="append", choices=sorted(TRAVERSABLE), help="restrict relationship types")
+    neighbors_cmd.add_argument("--include-stale", action="store_true")
+    neighbors_cmd.add_argument("--engine", choices=("auto", "memory"), default="auto", help=engine_help)
+    neighbors_cmd.add_argument("--json", action="store_true")
+    neighbors_cmd.set_defaults(func=cmd_neighbors)
+
+    paths_cmd = sub.add_parser("paths", parents=[shared], help="shortest paths between two nodes")
+    paths_cmd.add_argument("src")
+    paths_cmd.add_argument("dst")
+    paths_cmd.add_argument("--max-hops", type=int, default=4, help="1-5 hops")
+    paths_cmd.add_argument("--include-stale", action="store_true")
+    paths_cmd.add_argument("--engine", choices=("auto", "memory"), default="auto", help=engine_help)
+    paths_cmd.add_argument("--json", action="store_true")
+    paths_cmd.set_defaults(func=cmd_paths)
+
+    graph_cmd = sub.add_parser("graph", parents=[shared], help="graph system-of-record maintenance")
+    graph_sub = graph_cmd.add_subparsers(dest="action", required=True)
+    graph_sub.add_parser("stats", parents=[shared], help="counts per domain/label, revision, cache status")
+    verify_cmd = graph_sub.add_parser("verify", parents=[shared], help="compare memory with the database checksums")
+    verify_cmd.add_argument("--repair", action="store_true", help="force a full reload and rewrite the cache")
+    export_cmd = graph_sub.add_parser("export", parents=[shared], help="ontology-shaped node/edge dump")
+    export_cmd.add_argument("--format", default="jsonl", choices=("jsonl",))
+    export_cmd.add_argument("--out", help="write to a file instead of stdout")
+    migrate_cmd = graph_sub.add_parser("migrate", parents=[shared], help="full write of this graph to another backend")
+    migrate_cmd.add_argument("--to", required=True, choices=("neo4j", "memgraph", "memory"))
+    migrate_cmd.add_argument("--uri", help="target Bolt URI (default from NEO4J_URI / MEMGRAPH_URI)")
+    migrate_cmd.add_argument("--path", help="target graph.json for --to memory")
+    migrate_cmd.add_argument("--force", action="store_true", help="replace a non-empty target")
+    graph_cmd.set_defaults(func=cmd_graph)
 
     args = parser.parse_args(argv)
     if not getattr(args, "config", None):

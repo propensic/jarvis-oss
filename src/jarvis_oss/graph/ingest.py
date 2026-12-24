@@ -25,7 +25,7 @@ from jarvis_oss.graph.models import (
 )
 from jarvis_oss.graph.risk import compute_risk
 from jarvis_oss.graph.sentinel import compute_sentinel
-from jarvis_oss.graph.store import GraphStore, InMemoryStore, Neo4jStore
+from jarvis_oss.graph.store import GraphStore, InMemoryStore, CypherStore
 
 
 class IngestCrash(RuntimeError):
@@ -33,7 +33,7 @@ class IngestCrash(RuntimeError):
 
 
 def _mem(store: GraphStore) -> InMemoryStore:
-    if isinstance(store, Neo4jStore):
+    if isinstance(store, CypherStore):
         return store._memory
     return store  # type: ignore[return-value]
 
@@ -316,7 +316,7 @@ def ingest_records(
     expire_signals(mem, network)
 
     for record in records:
-        if isinstance(store, Neo4jStore):
+        if isinstance(store, CypherStore):
             def mutator(inner: InMemoryStore, rec=record) -> bool:
                 return apply_one_record(inner, rec, network, crash_before_commit=crash_before_commit)
 
@@ -339,9 +339,9 @@ def ingest_records(
 
     expired = expire_signals(mem, network)
     recompute_scores(mem, expired)
-    if isinstance(store, Neo4jStore) and expired:
-        store.sync_memory()
     prune_ledger(mem, network)
+    if isinstance(store, CypherStore):
+        store.sync_memory()
     return {"applied": applied, "skipped": skipped}
 
 

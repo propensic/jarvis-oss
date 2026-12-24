@@ -10,5 +10,23 @@ services:
     volumes:
       - neo4j_data:/data
 
+  # Alternative backend: docker compose --profile memgraph up -d memgraph
+  # Transactional storage + snapshot isolation are required; CypherStore refuses analytical mode.
+  memgraph:
+    image: memgraph/memgraph:latest
+    profiles: ["memgraph"]
+    ports:
+      - "7688:7687"
+    command:
+      - "--storage-mode=IN_MEMORY_TRANSACTIONAL"
+      - "--isolation-level=SNAPSHOT_ISOLATION"
+      - "--storage-wal-enabled=true"
+      - "--storage-snapshot-interval-sec=300"
+      - "--storage-snapshot-on-exit=true"
+      - "--also-log-to-stderr"
+    volumes:
+      - memgraph_data:/var/lib/memgraph
+
 volumes:
   neo4j_data:
+  memgraph_data:

@@ -5,13 +5,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from jarvis_oss.graph.models import SentinelScore, utcnow
-from jarvis_oss.graph.store import GraphStore, InMemoryStore, Neo4jStore
+from jarvis_oss.graph.store import GraphStore, InMemoryStore, CypherStore
 
 STANDARD_PORTS = {53, 80, 443}
 
 
 def _mem(store: GraphStore) -> InMemoryStore:
-    if isinstance(store, Neo4jStore):
+    if isinstance(store, CypherStore):
         return store._memory
     return store  # type: ignore[return-value]
 

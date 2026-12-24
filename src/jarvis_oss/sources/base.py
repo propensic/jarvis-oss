@@ -10,6 +10,7 @@ from typing import Any, Iterator
 from jarvis_oss.graph.models import (
     AutomationRef,
     AutomationSnapshot,
+    DataSnapshot,
     StateChangeRecord,
     DnsRecord,
     FlowRecord,
@@ -101,3 +102,20 @@ class AutomationSource(ABC):
     def reference_time(self) -> datetime | None:
         """Recorded dumps report their own observed_at so fixture runs are deterministic."""
         return None
+
+
+class DataSource(ABC):
+    """Read-only data/backup source. Never lists files, reads contents, or changes settings."""
+
+    name: str
+
+    def __init__(self, config: SourceConfig) -> None:
+        self.config = config
+
+    @property
+    def instance(self) -> str:
+        return str(self.config.options.get("instance") or "home")
+
+    @abstractmethod
+    def snapshot(self) -> DataSnapshot:
+        """Read stores, datasets, ACLs, and backup jobs. Must not write to the graph."""

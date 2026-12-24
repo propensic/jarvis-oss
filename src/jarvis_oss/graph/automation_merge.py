@@ -30,7 +30,7 @@ from jarvis_oss.graph.models import (
 )
 from jarvis_oss.graph.models import Assertion
 from jarvis_oss.graph.risk import compute_risk
-from jarvis_oss.graph.store import GraphStore, InMemoryStore, Neo4jStore
+from jarvis_oss.graph.store import GraphStore, InMemoryStore, CypherStore
 
 DEFAULT_HISTORY_WINDOW = timedelta(hours=24)
 DEFAULT_HISTORY_RETAIN = timedelta(days=7)
@@ -39,7 +39,7 @@ DEFAULT_LOOKBACK = timedelta(minutes=15)
 
 
 def _mem(store: GraphStore) -> InMemoryStore:
-    if isinstance(store, Neo4jStore):
+    if isinstance(store, CypherStore):
         return store._memory
     return store  # type: ignore[return-value]
 
